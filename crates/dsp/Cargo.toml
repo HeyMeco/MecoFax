@@ -1,0 +1,14 @@
+[package]
+name = "mecofax-dsp"
+description = "Pure-Rust fax modems (V.21, V.27ter, V.29, V.17), HDLC, tones and G.711 for MecoFax"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+rand = { workspace = true }
