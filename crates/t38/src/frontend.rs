@@ -13,7 +13,10 @@
 //!   reported when the matching `Receive` arrives while the carrier is still up.
 //! * `Finished` stops transmission (sends `no-signal` if a signal was on).
 //!
-//! Transmission details: indicators are sent `indicator_repeats` times (default 3).
+//! Transmission details: indicators are sent `indicator_repeats` times (default 3) when
+//! UDPTL has no error correction, and once with redundancy/FEC (those already repeat them in
+//! the following packets; repeated indicators with their own sequence numbers are not what
+//! spandsp or a FRITZ!Box send).
 //! V.21 HDLC: `v21-preamble`, 1 s of (virtual) flags, then the frame octets paced at
 //! 300 bit/s in `hdlc-data` chunks, each frame closed by `hdlc-fcs-OK`, the last one by
 //! `hdlc-fcs-OK-sig-end` (the FCS itself is not transmitted in T.38). Fast modems: the
@@ -43,6 +46,12 @@ pub struct FrontEndConfig {
     pub v21_slice_ms: u32,
     /// Packetisation interval for fast-modem data.
     pub fast_slice_ms: u32,
+    /// After a data signal (HDLC frames, TCF, image data), `no-signal` is sent this long
+    /// after the signal's nominal end. The receiving gateway still has to play out what
+    /// it buffered (and, for HDLC, append FCS and closing flag), so a `no-signal` exactly
+    /// at the nominal end can cut the signal short. An AVM FRITZ!Box truncates the DCS
+    /// that way and the call fails. `TxDone` is still reported at the nominal end.
+    pub signal_tail_ms: u32,
     /// A V.21 carrier is considered down if nothing arrives for this long after a
     /// complete frame (gateways that omit `sig-end`).
     pub v21_idle_timeout_ms: u32,
@@ -61,8 +70,10 @@ impl Default for FrontEndConfig {
             indicator_repeats: 3,
             v21_preamble_ms: 1000,
             ced_ms: 3000,
-            v21_slice_ms: 60,
+            // ~1 octet per packet at 300 bit/s, as spandsp and the FRITZ!Box send V.21
+            v21_slice_ms: 20,
             fast_slice_ms: 20,
+            signal_tail_ms: 200,
             v21_idle_timeout_ms: 1000,
             v21_busy_timeout_ms: 3000,
             fast_timeout_ms: 3000,
@@ -101,6 +112,9 @@ fn data_type_modulation(d: DataType) -> Option<Modulation> {
 #[derive(Debug)]
 enum Step {
     Ifp(IfpPacket),
+    /// Report `TxDone`; the job continues (signal tail).
+    TxDone,
+    /// End of the job; reports `TxDone` unless already reported.
     Done,
 }
 
@@ -109,6 +123,8 @@ struct TxJob {
     steps: VecDeque<(u64, Step)>,
     /// CNG: runs until preempted.
     endless: bool,
+    /// `TxDone` was already reported (the job is in its signal tail).
+    reported: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -219,8 +235,11 @@ impl T38FrontEnd {
             Command::Receive(mode) => self.set_mode(mode),
             Command::Finished => {
                 self.queue.clear();
-                self.job = None;
-                if self.signal_on {
+                // A job in its signal tail still sends its `no-signal` on time.
+                if !self.job.as_ref().is_some_and(|j| j.reported) {
+                    self.job = None;
+                }
+                if self.signal_on && self.job.is_none() {
                     self.send_no_signal = true;
                 }
             }
@@ -280,10 +299,17 @@ impl T38FrontEnd {
             let (at, step) = job.steps.pop_front().expect("step");
             match step {
                 Step::Ifp(p) => self.send_ifp(&p, out),
+                Step::TxDone => {
+                    job.reported = true;
+                    ev.push(Event::TxDone);
+                }
                 Step::Done => {
+                    let reported = job.reported;
                     self.job = None;
                     self.last_end = at;
-                    ev.push(Event::TxDone);
+                    if !reported {
+                        ev.push(Event::TxDone);
+                    }
                 }
             }
         }
@@ -372,8 +398,17 @@ impl T38FrontEnd {
         }
     }
 
+    /// How often an indicator packet is sent: `indicator_repeats` without UDPTL error
+    /// correction, once with redundancy/FEC.
+    fn indicator_repeats(&self) -> u8 {
+        match self.params.error_correction {
+            ErrorCorrection::None => self.cfg.indicator_repeats.max(1),
+            _ => 1,
+        }
+    }
+
     fn send_indicator(&mut self, i: Indicator, out: &mut Vec<Vec<u8>>) {
-        for _ in 0..self.cfg.indicator_repeats.max(1) {
+        for _ in 0..self.indicator_repeats() {
             self.send_ifp(&IfpPacket::indicator(i), out);
         }
     }
@@ -391,7 +426,7 @@ impl T38FrontEnd {
     }
 
     fn indicator_steps(&self, i: Indicator, at: u64, steps: &mut VecDeque<(u64, Step)>) {
-        for _ in 0..self.cfg.indicator_repeats.max(1) {
+        for _ in 0..self.indicator_repeats() {
             steps.push_back((at, Step::Ifp(IfpPacket::indicator(i))));
         }
     }
@@ -473,14 +508,21 @@ impl T38FrontEnd {
                 steps.push_back((t0, Step::Done));
             }
         }
-        TxJob { steps, endless }
+        TxJob {
+            steps,
+            endless,
+            reported: false,
+        }
     }
 
-    /// End of a data burst: `no-signal` indicators (they also carry the redundancy that
-    /// protects the burst's last packets), then TxDone.
+    /// End of a data burst: TxDone at the nominal end, then after `signal_tail_ms` the
+    /// `no-signal` indicators (they also carry the redundancy that protects the burst's
+    /// last packets). The next transmission starts after the tail.
     fn trailer(&self, end: u64, steps: &mut VecDeque<(u64, Step)>) {
-        self.indicator_steps(Indicator::NoSignal, end, steps);
-        steps.push_back((end, Step::Done));
+        steps.push_back((end, Step::TxDone));
+        let off = end + self.cfg.signal_tail_ms as u64;
+        self.indicator_steps(Indicator::NoSignal, off, steps);
+        steps.push_back((off, Step::Done));
     }
 
     fn training_steps(
@@ -525,19 +567,30 @@ impl T38FrontEnd {
             FieldType::T4NonEcmData
         };
 
-        // Group units into slices by their start time.
+        // Group units into slices by their start time. HDLC end markers (`fcs-OK`, which
+        // becomes `fcs-OK-sig-end` for the last frame) go into a packet of their own, sent
+        // when the frame's data is done, as spandsp and the FRITZ!Box do. A FRITZ!Box
+        // drops the data of a packet that also carries `fcs-OK-sig-end`: it sent the
+        // remote a DCS without its last octet, and the call failed.
         let mut slices: Vec<(u64, Vec<DataField>)> = Vec::new();
         let mut bit_pos: u64 = 0;
         for u in units {
             let t_off = bit_pos * 1000 / rate;
-            let idx = t_off / slice;
-            let at = start + idx * slice;
-            if slices.last().is_none_or(|(t, _)| *t != at) {
-                slices.push((at, Vec::new()));
-            }
-            let fields = &mut slices.last_mut().expect("slice").1;
+            // keep packet times monotonic
+            let not_before = slices.last().map_or(start, |(t, _)| *t);
             match *u {
                 Unit::Byte(b) => {
+                    let at = (start + t_off / slice * slice).max(not_before);
+                    let new_slice = match slices.last() {
+                        Some((t, fields)) => {
+                            *t != at || fields.last().is_some_and(|f| f.field_type != data_ft)
+                        }
+                        None => true,
+                    };
+                    if new_slice {
+                        slices.push((at, Vec::new()));
+                    }
+                    let fields = &mut slices.last_mut().expect("slice").1;
                     // T.38 carries octets in transmission order, first bit = MSB
                     // (our internal convention is LSB-first).
                     let b = b.reverse_bits();
@@ -548,7 +601,8 @@ impl T38FrontEnd {
                     bit_pos += 8;
                 }
                 Unit::FrameEnd => {
-                    fields.push(DataField::empty(FieldType::HdlcFcsOk));
+                    let at = (start + t_off).max(not_before);
+                    slices.push((at, vec![DataField::empty(FieldType::HdlcFcsOk)]));
                     bit_pos += 24;
                 }
             }

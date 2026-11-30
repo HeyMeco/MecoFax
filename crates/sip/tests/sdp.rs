@@ -87,7 +87,7 @@ fn parse_asterisk_t38() {
         ErrorCorrection::Redundancy(sdp::OUR_REDUNDANCY)
     );
     assert!(!p.fill_bit_removal);
-    // our answer: same version, redundancy, our limits
+    // our answer: version capped at OUR_MAX_T38_VERSION, redundancy, our limits
     let (ours, session) = sdp::t38_answer(&p);
     assert_eq!(ours.version, 0);
     assert_eq!(ours.max_datagram, sdp::OUR_MAX_DATAGRAM);
@@ -109,11 +109,33 @@ fn parse_fritzbox_t38() {
     assert!(!p.fill_bit_removal);
     assert!(matches!(p.error_correction, ErrorCorrection::Fec { .. }));
     let (ours, session) = sdp::t38_answer(&p);
-    assert_eq!(ours.version, 3);
+    // A FRITZ!Box advertising version 3 gets a version 0 answer: it encodes IFP field
+    // types in the 1998 layout regardless of the version it advertises.
+    assert_eq!(ours.version, 0);
+    assert_eq!(session.version, 0);
     assert_eq!(ours.max_bit_rate, 9600);
     assert!(matches!(ours.error_correction, ErrorCorrection::Fec { .. }));
     assert_eq!(session.max_datagram, 72);
     assert_eq!(session.max_bit_rate, 9600);
+}
+
+/// The FRITZ!Box offers both redundancy and FEC; we pick FEC (as Asterisk/spandsp do, which
+/// a FRITZ!Box accepts) and answer with version 0.
+#[test]
+fn fritzbox_offer_with_two_ec_methods_prefers_fec() {
+    let offer = "v=0\r\no=user 16352495 16352496 IN IP4 192.168.0.1\r\ns=call\r\nc=IN IP4 192.168.0.1\r\nt=0 0\r\nm=image 7080 udptl t38\r\na=T38FaxVersion:1\r\na=T38MaxBitRate:14400\r\na=T38FaxTranscodingMMR\r\na=T38FaxTranscodingJBIG\r\na=T38FaxRateManagement:transferredTCF\r\na=T38FaxUdpEC:t38UDPRedundancy\r\na=T38FaxUdpEC:t38UDPFEC\r\na=T38FaxMaxDatagram:512\r\na=sendrecv\r\n";
+    let s = SessionDescription::parse(offer).unwrap();
+    let p = sdp::parse_t38(s.t38().unwrap());
+    assert!(matches!(p.error_correction, ErrorCorrection::Fec { .. }));
+    let (ours, session) = sdp::t38_answer(&p);
+    assert_eq!(ours.version, 0);
+    assert!(matches!(ours.error_correction, ErrorCorrection::Fec { .. }));
+    assert!(matches!(session.error_correction, ErrorCorrection::Fec { .. }));
+    let media = sdp::t38_media(9, &ours);
+    assert_eq!(
+        media.attr("T38FaxUdpEC").flatten().map(str::to_ascii_lowercase),
+        Some("t38udpfec".to_string())
+    );
 }
 
 #[test]

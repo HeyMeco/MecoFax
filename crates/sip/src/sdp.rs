@@ -450,6 +450,15 @@ pub const OUR_REDUNDANCY: u8 = 3;
 pub const OUR_MAX_DATAGRAM: u32 = 400;
 /// Our receive buffer (advertised).
 pub const OUR_MAX_BUFFER: u32 = 2000;
+/// Highest T.38 version we offer or accept in an answer.
+///
+/// Version 0 is the only one with a single wire format. For versions 1-3, T.38
+/// Corrigendum 1 added an extension bit to the IFP `field-type`, but much deployed gear
+/// (e.g. AVM FRITZ!Box, and Wireshark by default) keeps the 1998 layout while
+/// advertising version 1. A peer like that misreads our `hdlc-fcs-OK`
+/// as `hdlc-sig-end` and drops every frame. Answering with version 0 (allowed: the
+/// answerer may lower the version) avoids that ambiguity.
+pub const OUR_MAX_T38_VERSION: u8 = 0;
 
 fn flag_value(v: Option<&str>) -> bool {
     match v {
@@ -466,17 +475,25 @@ pub fn parse_t38(m: &Media) -> T38Params {
             .and_then(|v| v.trim().parse::<u32>().ok())
     };
     let d = T38Params::default();
-    let ec = match m
-        .attr("T38FaxUdpEC")
-        .flatten()
+    // A peer may list several T38FaxUdpEC lines (a FRITZ!Box offers redundancy and FEC).
+    // Prefer FEC, then redundancy, as Asterisk/spandsp do: that combination is verified
+    // against a FRITZ!Box, our redundancy stream was not accepted by it.
+    let ecs: Vec<String> = m
+        .attributes
+        .iter()
+        .filter(|a| a.name.eq_ignore_ascii_case("T38FaxUdpEC"))
+        .filter_map(|a| a.value.as_deref())
         .map(|v| v.trim().to_ascii_lowercase())
-    {
-        Some(v) if v == "t38udpfec" => ErrorCorrection::Fec {
+        .collect();
+    let ec = if ecs.iter().any(|v| v == "t38udpfec") {
+        ErrorCorrection::Fec {
             span: 3,
             entries: 3,
-        },
-        Some(v) if v == "t38udpnoec" => ErrorCorrection::None,
-        _ => ErrorCorrection::Redundancy(OUR_REDUNDANCY),
+        }
+    } else if !ecs.is_empty() && ecs.iter().all(|v| v == "t38udpnoec") {
+        ErrorCorrection::None
+    } else {
+        ErrorCorrection::Redundancy(OUR_REDUNDANCY)
     };
     let rm = match m.attr("T38FaxRateManagement").flatten() {
         Some(v) if v.trim().eq_ignore_ascii_case("localTCF") => RateManagement::LocalTcf,
@@ -500,7 +517,7 @@ pub fn parse_t38(m: &Media) -> T38Params {
 /// Our T.38 offer parameters.
 pub fn t38_offer_params() -> T38Params {
     T38Params {
-        version: 0,
+        version: OUR_MAX_T38_VERSION,
         max_bit_rate: 14400,
         rate_management: RateManagement::TransferredTcf,
         max_buffer: OUR_MAX_BUFFER,
@@ -513,7 +530,9 @@ pub fn t38_offer_params() -> T38Params {
 /// Answer a remote T.38 offer. Returns (parameters to put into our answer SDP,
 /// parameters for the session = what the front-end uses for sending).
 pub fn t38_answer(remote: &T38Params) -> (T38Params, T38Params) {
-    let version = remote.version.min(3);
+    // No effect while OUR_MAX_T38_VERSION is 0, but correct if it is ever raised.
+    #[allow(clippy::unnecessary_min_or_max)]
+    let version = remote.version.min(OUR_MAX_T38_VERSION);
     let max_bit_rate = remote.max_bit_rate.clamp(2400, 14400);
     let ours = T38Params {
         version,

@@ -384,7 +384,8 @@ async fn direct_t38_in_initial_invite() {
         }
     };
     assert!(ok.contains("m=image "), "{ok}");
-    assert!(ok.contains("a=T38FaxVersion:1"), "{ok}");
+    // offered version 1, answered with version 0 (sdp::OUR_MAX_T38_VERSION)
+    assert!(ok.contains("a=T38FaxVersion:0"), "{ok}");
     let to = ok
         .lines()
         .find(|l| l.to_ascii_lowercase().starts_with("to:"))
@@ -405,7 +406,7 @@ async fn direct_t38_in_initial_invite() {
     let t = call.t38().unwrap();
     assert_eq!(t.remote, udptl.local_addr().unwrap());
     assert_eq!(t.params.max_datagram, 300);
-    assert_eq!(t.params.version, 1);
+    assert_eq!(t.params.version, 0);
     t.socket.send_to(b"x", t.remote).await.unwrap();
     let (n, _) = timeout(Duration::from_secs(2), udptl.recv_from(&mut buf))
         .await

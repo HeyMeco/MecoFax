@@ -542,6 +542,7 @@ fn full_exchange_sequence_and_cng() {
     sim.b.fe.execute(0, Command::Receive(RxMode::Hdlc));
     let mut b_state = 0;
     let mut a_state = 0;
+    let mut a_tx_done = 0;
     let page2 = page.clone();
     sim.run(40_000, move |now, is_a, e, fe| {
         if is_a {
@@ -604,9 +605,14 @@ fn full_exchange_sequence_and_cng() {
                 ) if data[2] == 0x8C => a_state = 6, // MCF
                 _ => {}
             }
-            if a_state == 2 && *e == Event::TxDone && !fe.is_transmitting() {
-                a_state = 3;
-                fe.execute(now, Command::Receive(RxMode::Hdlc));
+            // State 2 queued Silence, DCS, Silence, TCF: switch to receiving (for CFR) on the
+            // 4th TxDone, at the nominal end of TCF, while its signal tail is still pending.
+            if a_state == 2 && *e == Event::TxDone {
+                a_tx_done += 1;
+                if a_tx_done == 4 {
+                    a_state = 3;
+                    fe.execute(now, Command::Receive(RxMode::Hdlc));
+                }
             }
         } else {
             match (b_state, e) {
@@ -984,6 +990,116 @@ fn cng_is_preempted_and_finished_sends_no_signal() {
     assert!(ev.is_empty());
     assert_eq!(out.len(), 3); // no-signal
     assert!(!fe.is_transmitting());
+}
+
+/// `no-signal` after an HDLC burst comes `signal_tail_ms` after its nominal end (the
+/// receiving gateway still plays out FCS and flag), but TxDone is reported at the
+/// nominal end. A FRITZ!Box truncated the DCS when `no-signal` came right at the end.
+#[test]
+fn no_signal_waits_for_signal_tail() {
+    let cfg = mecofax_t38::FrontEndConfig::default();
+    let mut fe = T38FrontEnd::new(params(ErrorCorrection::None));
+    fe.execute(
+        0,
+        Command::SendHdlc {
+            frames: vec![vec![0xFF, 0x13, 0x83, 0, 0x46, 0xF8, 0x44]],
+        },
+    );
+    let version = T38Params::default().version;
+    let is_no_signal = |d: &Vec<u8>| {
+        mecofax_t38::udptl::UdptlDecoder::new()
+            .push(d)
+            .unwrap()
+            .iter()
+            .any(|p| {
+                IfpPacket::decode(&p.ifp, version).is_ok_and(|i| {
+                    i.msg == mecofax_t38::ifp::MsgType::Indicator(Indicator::NoSignal)
+                })
+            })
+    };
+    let mut out = Vec::new();
+    let mut tx_done_at = None;
+    let mut no_signal_at = None;
+    for now in (0..5000).step_by(10) {
+        let ev = fe.poll(now, &mut out);
+        if tx_done_at.is_none() && ev.contains(&Event::TxDone) {
+            tx_done_at = Some(now);
+        }
+        if no_signal_at.is_none() && out.iter().any(is_no_signal) {
+            no_signal_at = Some(now);
+        }
+        out.clear();
+    }
+    let (done, ns) = (tx_done_at.expect("TxDone"), no_signal_at.expect("no-signal"));
+    // preamble + 10 octets + FCS/flag at 300 bit/s
+    let end = cfg.v21_preamble_ms as u64 + ((7 * 8 + 24) * 1000u64).div_ceil(300);
+    assert!(done.abs_diff(end) <= 10, "TxDone at {done}, expected ~{end}");
+    assert!(
+        ns.abs_diff(end + cfg.signal_tail_ms as u64) <= 10,
+        "no-signal at {ns}, expected ~{}",
+        end + cfg.signal_tail_ms as u64
+    );
+    assert!(!fe.is_transmitting());
+}
+
+/// HDLC end markers travel in packets of their own, after the frame's data (as spandsp
+/// and the FRITZ!Box send them). A FRITZ!Box drops the data of a packet that also carries
+/// `fcs-OK-sig-end`, which cut the last octet off our DCS.
+#[test]
+fn hdlc_end_markers_in_own_packets() {
+    for ec in [ErrorCorrection::None, ErrorCorrection::Redundancy(3)] {
+        let p = params(ec);
+        let version = p.version;
+        let mut fe = T38FrontEnd::new(p);
+        // TSI + DCS as sent to the FRITZ!Box
+        let tsi = [vec![0xFF, 0x03, 0x43], b"27388854 102 94+    ".to_vec()].concat();
+        let dcs = vec![0xFF, 0x13, 0x83, 0x00, 0x62, 0xF8, 0x44];
+        fe.execute(0, Command::SendHdlc { frames: vec![tsi.clone(), dcs.clone()] });
+        let mut dec = mecofax_t38::udptl::UdptlDecoder::new();
+        let mut pkts: Vec<(u64, IfpPacket)> = Vec::new();
+        let mut out = Vec::new();
+        for now in (0..6000).step_by(5) {
+            fe.poll(now, &mut out);
+            for d in out.drain(..) {
+                for del in dec.push(&d).unwrap() {
+                    pkts.push((now, IfpPacket::decode(&del.ifp, version).unwrap()));
+                }
+            }
+        }
+        let is_end = |f: &DataField| {
+            matches!(
+                f.field_type,
+                FieldType::HdlcFcsOk | FieldType::HdlcFcsOkSigEnd | FieldType::HdlcSigEnd
+            )
+        };
+        let mut data_bytes = 0usize;
+        let mut ends = Vec::new();
+        for (at, pkt) in &pkts {
+            let has_data = pkt.fields.iter().any(|f| f.field_type == FieldType::HdlcData);
+            let has_end = pkt.fields.iter().any(is_end);
+            assert!(!(has_data && has_end), "{ec:?}: data and end marker in one packet: {pkt:?}");
+            for f in &pkt.fields {
+                if f.field_type == FieldType::HdlcData {
+                    data_bytes += f.data.len();
+                } else if is_end(f) {
+                    ends.push((*at, f.field_type, data_bytes));
+                }
+            }
+        }
+        // one end marker per frame, each after all of that frame's octets
+        assert_eq!(
+            ends.iter().map(|e| (e.1, e.2)).collect::<Vec<_>>(),
+            vec![
+                (FieldType::HdlcFcsOk, tsi.len()),
+                (FieldType::HdlcFcsOkSigEnd, tsi.len() + dcs.len()),
+            ],
+            "{ec:?}"
+        );
+        // the DCS end marker is not sent before the DCS octets have been transmitted
+        let preamble = mecofax_t38::FrontEndConfig::default().v21_preamble_ms as u64;
+        let dcs_done = preamble + (((tsi.len() * 8 + 24 + dcs.len() * 8) * 1000) / 300) as u64;
+        assert!(ends[1].0 + 5 >= dcs_done, "{ec:?}: sig-end at {} < {dcs_done}", ends[1].0);
+    }
 }
 
 /// Octets as carried by T.38 (MSB-first transmission order).
