@@ -1,0 +1,25 @@
+[package]
+name = "mecofax-engine"
+description = "Fax call engine: connects SIP calls to the T.30 engine over G.711 or T.38"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+mecofax-dsp = { workspace = true }
+mecofax-t4 = { workspace = true }
+mecofax-t30 = { workspace = true }
+mecofax-t38 = { workspace = true }
+mecofax-sip = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+futures = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+serde = { workspace = true }
+
+[dev-dependencies]
+tracing-subscriber = { workspace = true }

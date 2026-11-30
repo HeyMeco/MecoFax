@@ -7,6 +7,7 @@ members = [
     "crates/t38",
     "crates/sip",
     "crates/render",
+    "crates/engine",
 ]
 
 [workspace.package]
@@ -27,6 +28,7 @@ mecofax-t30 = { path = "crates/t30" }
 mecofax-t38 = { path = "crates/t38" }
 mecofax-sip = { path = "crates/sip" }
 mecofax-render = { path = "crates/render" }
+mecofax-engine = { path = "crates/engine" }
 
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"

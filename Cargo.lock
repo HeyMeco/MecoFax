@@ -712,6 +712,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "mecofax-engine"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "mecofax-dsp",
+ "mecofax-sip",
+ "mecofax-t30",
+ "mecofax-t38",
+ "mecofax-t4",
+ "serde",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "mecofax-render"
 version = "0.1.0"
 dependencies = [
