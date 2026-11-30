@@ -450,6 +450,9 @@ struct JsonSend {
     to: ToField,
     #[serde(default)]
     files: Vec<JsonFile>,
+    /// Plain text typeset as pages ahead of the files.
+    #[serde(default)]
+    text: Option<String>,
     #[serde(default)]
     subject: Option<String>,
     #[serde(default)]
@@ -476,6 +479,13 @@ fn truthy(v: &str) -> bool {
         v.trim().to_lowercase().as_str(),
         "1" | "true" | "yes" | "on"
     )
+}
+
+/// Puts a non-blank `text` field in front of the files as a plain text document.
+fn push_text(files: &mut Vec<(String, Vec<u8>)>, text: Option<&str>) {
+    if let Some(t) = text.filter(|t| !t.trim().is_empty()) {
+        files.insert(0, ("text.txt".into(), t.as_bytes().to_vec()));
+    }
 }
 
 #[allow(clippy::type_complexity)]
@@ -512,9 +522,11 @@ pub async fn simple_send(
             .flat_map(|s| s.split(',').map(|x| x.trim().to_string()))
             .filter(|s| !s.is_empty())
             .collect();
+        let mut files = f.files.clone();
+        push_text(&mut files, f.field("text"));
         (
             to,
-            f.files.clone(),
+            files,
             f.field("subject").map(str::to_string),
             f.field("cover").is_some_and(truthy),
             f.field("cover_message").map(str::to_string),
@@ -527,6 +539,7 @@ pub async fn simple_send(
             .await
             .map_err(|e| ApiError::unprocessable("validation", e.body_text()))?;
         let mut files = Vec::new();
+        push_text(&mut files, b.text.as_deref());
         for (i, f) in b.files.iter().enumerate() {
             let data = util::b64_decode(&f.content_base64).ok_or_else(|| {
                 ApiError::validation(&[(format!("files.{i}.content_base64").as_str(), "invalid")])

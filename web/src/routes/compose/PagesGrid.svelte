@@ -5,7 +5,7 @@
   import type { GridItem } from './types';
   import PageImage from '../../lib/ui/PageImage.svelte';
   import { t } from '../../lib/i18n/index.svelte';
-  import { RotateCcw, RotateCw, Copy, Trash2, Maximize2, GripVertical } from '@lucide/svelte';
+  import { RotateCcw, RotateCw, Copy, Trash2, Maximize2, GripVertical, PencilLine } from '@lucide/svelte';
 
   interface Props {
     items: GridItem[];
@@ -15,8 +15,10 @@
     onchange: (items: GridItem[]) => void;
     onopen: (index: number) => void;
     offset?: number; // page number offset (cover page)
+    /** Edit the text behind a typed/plain-text page. */
+    onedit?: (uploadId: string) => void;
   }
-  let { items, uploads, previewUrl, onchange, onopen, offset = 0 }: Props = $props();
+  let { items, uploads, previewUrl, onchange, onopen, offset = 0, onedit }: Props = $props();
 
   let gridEl: HTMLDivElement | undefined = $state();
   let dragKey = $state<string | null>(null);
@@ -205,6 +207,9 @@
         <span class="grip" aria-hidden="true"><GripVertical size={14} /></span>
         <div class="hover-acts">
           <button type="button" class="act" onclick={() => onopen(i)} title={t('compose.pages.open')} aria-label={t('compose.pages.open')}><Maximize2 size={15} /></button>
+          {#if onedit && up?.kind === 'text'}
+            <button type="button" class="act" onclick={() => onedit(it.upload_id)} title={t('compose.text.edit')} aria-label={t('compose.text.edit')}><PencilLine size={15} /></button>
+          {/if}
         </div>
       </div>
       <div class="foot">

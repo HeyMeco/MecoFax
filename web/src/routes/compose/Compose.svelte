@@ -37,6 +37,7 @@
     X,
     ClipboardPaste,
     FileStack,
+    PencilLine,
   } from '@lucide/svelte';
 
   let { draftId }: { draftId?: string } = $props();
@@ -65,6 +66,12 @@
   let fileInput: HTMLInputElement | undefined = $state();
   let rcptInput: RecipientInput | undefined = $state();
   let renderVersion = $state(0);
+  // "Write text" editor: typed text becomes a plain text upload.
+  let textOpen = $state(false);
+  let textBody = $state('');
+  let textEditing = $state<string | null>(null); // upload id being edited, null = new text
+  let textSaving = $state(false);
+  let textError = $state('');
   let keySeq = 0;
   let creating: Promise<Draft> | null = null;
 
@@ -379,6 +386,78 @@
     }
   }
 
+  // ---------- write text ----------
+  // Mirrors the server's text layout (crates/render/src/textdoc.rs): 80 columns, 60 lines per A4 page.
+  const TEXT_COLS = 80;
+  const TEXT_LINES = 60;
+  const textPages = $derived(
+    textBody
+      .split('\f')
+      .reduce((n, part) => n + Math.max(1, Math.ceil(part.split('\n').reduce((l, line) => l + Math.max(1, Math.ceil(line.length / TEXT_COLS)), 0) / TEXT_LINES)), 0),
+  );
+
+  function openText() {
+    // A new text keeps an unsent draft from before; switching from editing starts empty.
+    if (textEditing) textBody = '';
+    textEditing = null;
+    textError = '';
+    textOpen = true;
+  }
+
+  async function editText(uploadId: string) {
+    try {
+      const res = await fetch(url(`/uploads/${uploadId}/original`), { credentials: 'same-origin' });
+      if (!res.ok) throw new Error(res.statusText);
+      textBody = await res.text();
+      textEditing = uploadId;
+      textError = '';
+      textOpen = true;
+    } catch (e) {
+      toast({ kind: 'error', title: t('compose.text.loadFailed'), message: errorText(e) });
+    }
+  }
+
+  function textFilename(): string {
+    const prev = textEditing ? uploads[textEditing]?.filename : null;
+    if (prev) return prev;
+    const first = textBody.split('\n').find((l) => l.trim())?.trim() ?? '';
+    const base = first.replace(/[\\/:*?"<>|\x00-\x1f]+/g, ' ').replace(/\s+/g, ' ').slice(0, 40).trim();
+    return `${base || t('compose.text.default')}.txt`;
+  }
+
+  async function saveText() {
+    if (!textBody.trim()) {
+      textError = t('compose.text.empty');
+      return;
+    }
+    const file = new File([textBody], textFilename(), { type: 'text/plain' });
+    if (!textEditing) {
+      addFiles([file]);
+      textBody = '';
+      textOpen = false;
+      return;
+    }
+    // Editing: upload the new text, then swap its pages in where the old ones were.
+    textSaving = true;
+    try {
+      const [u] = await upload<Upload[]>('/uploads', [file]).promise;
+      uploads = { ...uploads, [u.id]: u };
+      const old = textEditing;
+      const at = items.findIndex((it) => it.upload_id === old);
+      const fresh = withKeys(Array.from({ length: Math.max(1, u.source_pages) }, (_, p) => ({ upload_id: u.id, source_page: p, rotation: '0' as const })));
+      const rest = items.filter((it) => it.upload_id !== old);
+      const pos = at < 0 ? rest.length : items.slice(0, at).filter((it) => it.upload_id !== old).length;
+      setItems([...rest.slice(0, pos), ...fresh, ...rest.slice(pos)]);
+      textOpen = false;
+      textBody = '';
+      textEditing = null;
+    } catch (e) {
+      textError = errorText(e);
+    } finally {
+      textSaving = false;
+    }
+  }
+
   // ---------- pages ----------
   function previewUrl(it: GridItem): string {
     const o = renderOptions;
@@ -630,6 +709,7 @@
             {#if items.length}<span class="badge">{t('common.pages', { n: items.length })}</span>{/if}
             <div class="spacer"></div>
             {#if items.length}
+              <button class="btn sm" onclick={openText} aria-label={t('compose.text.write')}><PencilLine size={15} /> <span class="hide-mobile">{t('compose.text.write')}</span></button>
               <button class="btn sm" onclick={() => fileInput?.click()} aria-label={t('compose.addFiles')}><FilePlus2 size={15} /> <span class="hide-mobile">{t('compose.addFiles')}</span></button>
             {/if}
           </div>
@@ -643,6 +723,7 @@
               <span class="drop-types">PDF · JPG · PNG · TIFF · TXT · {t('compose.drop.max')}</span>
             </button>
             <div class="paste-row">
+              <button class="btn sm" onclick={openText}><PencilLine size={15} /> {t('compose.text.write')}</button>
               <button class="btn ghost sm" onclick={pasteFromClipboard}><ClipboardPaste size={15} /> {t('compose.pasteBtn')}</button>
               <span class="muted small">{t('compose.pasteKbd')}</span>
             </div>
@@ -680,7 +761,7 @@
           {/if}
 
           {#if items.length}
-            <PagesGrid {items} {uploads} {previewUrl} onchange={setItems} onopen={(i) => openPreview(i + (coverOn ? 1 : 0))} offset={coverOn ? 1 : 0} />
+            <PagesGrid {items} {uploads} {previewUrl} onchange={setItems} onopen={(i) => openPreview(i + (coverOn ? 1 : 0))} onedit={editText} offset={coverOn ? 1 : 0} />
           {/if}
           {#if errors.items}<div class="error-text">{errors.items}</div>{/if}
         </section>
@@ -803,6 +884,44 @@
       <a class="btn" href={url(`/drafts/${draft.id}/pdf`)} data-native target="_blank" rel="noopener"><Download size={16} /> {t('compose.downloadPdf')}</a>
     {/if}
     <button class="btn primary" onclick={() => { previewOpen = false; }}>{t('common.close')}</button>
+  {/snippet}
+</Modal>
+
+<!-- Write / edit text -->
+<Modal bind:open={textOpen} size="lg" title={textEditing ? t('compose.text.editTitle') : t('compose.text.title')} description={t('compose.text.desc')} persistent={textSaving}>
+  <label class="label" for="c-text">{t('compose.text.label')}</label>
+  <!-- svelte-ignore a11y_autofocus -->
+  <textarea
+    id="c-text"
+    class="textarea text-body"
+    rows="18"
+    autofocus
+    spellcheck="true"
+    bind:value={textBody}
+    oninput={() => (textError = '')}
+    onkeydown={(e) => {
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        void saveText();
+      }
+    }}
+    placeholder={t('compose.text.ph')}
+    aria-invalid={!!textError}
+  ></textarea>
+  <div class="text-meta">
+    {#if textError}
+      <span class="error-text">{textError}</span>
+    {:else}
+      <span class="muted small">{t('compose.text.chars', { n: textBody.length })}{textBody.trim() ? ` · ≈ ${t('common.pages', { n: textPages })}` : ''}</span>
+    {/if}
+    <span class="muted small hide-mobile">{t('compose.text.kbd')}</span>
+  </div>
+  {#snippet footer()}
+    <button class="btn" onclick={() => (textOpen = false)} disabled={textSaving}>{t('common.cancel')}</button>
+    <button class="btn primary" onclick={saveText} disabled={textSaving}>
+      {#if textSaving}<LoaderCircle size={16} class="spin" />{:else}<Check size={16} />{/if}
+      {textEditing ? t('compose.text.update') : t('compose.text.add')}
+    </button>
   {/snippet}
 </Modal>
 
@@ -1024,6 +1143,19 @@
     justify-content: center;
     margin-top: var(--sp-3);
     flex-wrap: wrap;
+  }
+  .text-body {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: var(--fs-md);
+    line-height: 1.45;
+    resize: vertical;
+    min-height: 240px;
+  }
+  .text-meta {
+    display: flex;
+    justify-content: space-between;
+    gap: var(--sp-3);
+    margin-top: var(--sp-2);
   }
   .tasks {
     list-style: none;

@@ -234,9 +234,11 @@ Progress = {"phase": "dialing"|"ringing"|"connected"|"negotiating"|"transferring
 
 ### Simple send (API convenience)
 
-`POST /send` (multipart). Fields: `to` (repeatable, number), `file` (repeatable), and optionally `subject`,
-`cover` ("true"), `cover_message`, `from_number_id`, `resolution`, `schedule_at`. Returns `{"jobs": [Job]}`.
-A JSON alternative: `{"to": [..], "files": [{"filename", "content_base64"}], ...}`.
+`POST /send` (multipart). Fields: `to` (repeatable, number), `file` (repeatable), `text`, and optionally
+`subject`, `cover` ("true"), `cover_message`, `from_number_id`, `resolution`, `schedule_at`. Returns `{"jobs": [Job]}`.
+`text` is plain text typeset on A4 pages (monospace, word wrap, form feed = new page) and sent before any files,
+so a fax needs no attachment at all. At least one of `file`, `text` or `cover` is required.
+A JSON alternative: `{"to": [..], "text": "...", "files": [{"filename", "content_base64"}], ...}`.
 
 ## Inbox (received faxes)
 

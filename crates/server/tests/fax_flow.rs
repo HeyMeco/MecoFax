@@ -394,6 +394,15 @@ async fn simple_send_multipart_and_json() {
     let v = t.post("/send", json!({"to": ["+4930999123"], "files": [{"filename": "a.txt", "content_base64": b64}], "resolution": "standard"})).await;
     let jid = v["jobs"][0]["id"].as_str().unwrap().to_string();
     t.wait_job_status(&jid, "sent").await;
+    // Plain text instead of a file, and text ahead of an attachment.
+    let v = t.post("/send", json!({"to": "0301234567", "text": "Hallo,\nbitte zurückrufen."})).await;
+    assert_eq!(v["jobs"][0]["pages"], 1, "{v}");
+    let v = t.post("/send", json!({"to": "0301234567", "text": "Anbei:", "files": [{"filename": "a.png", "content_base64": mecofax_server::util::b64(&png())}]})).await;
+    assert_eq!(v["jobs"][0]["pages"], 2, "{v}");
+    let (st, _) = t
+        .call(Method::POST, "/send", Some(json!({"to": ["0301234567"], "text": "  \n "})))
+        .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
     let (st, _) = t
         .call(Method::POST, "/send", Some(json!({"to": [], "files": []})))
         .await;

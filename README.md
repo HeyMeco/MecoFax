@@ -17,7 +17,7 @@ faxes into a web inbox. It was inspired by scanserv.js and FRITZ!Fax.
 - **Several lines and numbers.** Multiple SIP accounts, each with any number of fax numbers. Per number you
   can set receive/send, caller ID, a dial prefix, a station ID and forwarding rules.
 - **Web UI in German and English.** A setup wizard with a FRITZ!Box guide and live line status, then:
-  - **Composer:** drag & drop, previews of the actual 1-bit fax rendering, page reordering and rotation, cover
+  - **Composer:** drag & drop or type plain text right in the browser, previews of the actual 1-bit fax rendering, page reordering and rotation, cover
     page, scheduled sending.
   - **Inbox:** page viewer, PDF/TIFF download, forwarding.
   - **Other screens:** outbox with live progress and transmission reports, journal, phonebook (vCard, CSV and
