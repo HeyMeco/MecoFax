@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/dsp",
     "crates/t4",
+    "crates/t30",
 ]
 
 [workspace.package]
@@ -19,6 +20,7 @@ all = { level = "warn", priority = -1 }
 [workspace.dependencies]
 mecofax-dsp = { path = "crates/dsp" }
 mecofax-t4 = { path = "crates/t4" }
+mecofax-t30 = { path = "crates/t30" }
 
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"

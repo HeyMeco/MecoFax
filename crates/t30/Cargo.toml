@@ -1,0 +1,20 @@
+[package]
+name = "mecofax-t30"
+description = "Sans-IO T.30 fax protocol engine (with ECM) and G.711 audio front-end for MecoFax"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+mecofax-dsp = { workspace = true }
+mecofax-t4 = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+serde = { workspace = true }
+
+[dev-dependencies]
+rand = { workspace = true }
+tracing-subscriber = { workspace = true }
