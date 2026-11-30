@@ -1,0 +1,24 @@
+[package]
+name = "mecofax-sip"
+description = "SIP user agent (IP phone) with RTP/G.711 and T.38 re-INVITE support for MecoFax"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+mecofax-t38 = { workspace = true }
+rsipstack = { version = "0.8.9", default-features = false, features = ["platform-tokio"] }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+futures = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+serde = { workspace = true }
+rand = { workspace = true }
+
+[dev-dependencies]
+md-5 = "0.11"
+tracing-subscriber = { workspace = true }

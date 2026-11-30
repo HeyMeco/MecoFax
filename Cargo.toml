@@ -5,6 +5,7 @@ members = [
     "crates/t4",
     "crates/t30",
     "crates/t38",
+    "crates/sip",
 ]
 
 [workspace.package]
@@ -23,6 +24,7 @@ mecofax-dsp = { path = "crates/dsp" }
 mecofax-t4 = { path = "crates/t4" }
 mecofax-t30 = { path = "crates/t30" }
 mecofax-t38 = { path = "crates/t38" }
+mecofax-sip = { path = "crates/sip" }
 
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
