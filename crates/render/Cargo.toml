@@ -1,0 +1,29 @@
+[package]
+name = "mecofax-render"
+description = "Document rasterization (PDF, images, text) to fax pages, cover pages, header lines, previews and PDF output for MecoFax"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+include = ["src/**", "assets/**", "Cargo.toml"]
+
+[lints]
+workspace = true
+
+[dependencies]
+mecofax-t4 = { workspace = true }
+thiserror = { workspace = true }
+serde = { workspace = true }
+# Pure-Rust PDF rasterizer.
+hayro = "0.9"
+# Pure-Rust PDF writer.
+pdf-writer = "0.15"
+# Image decoding: only pure-Rust decoders (no avif/rav1e/nasm, no rayon).
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp", "tiff"] }
+# Multi-page TIFF access (same version as used by `image`). CCITT pages are decoded with
+# mecofax-t4.
+tiff = { version = "0.11", default-features = false, features = ["deflate", "lzw", "jpeg"] }
+# Pure-Rust font loading and glyph rasterization.
+ab_glyph = { version = "0.2", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+rand = { workspace = true }
