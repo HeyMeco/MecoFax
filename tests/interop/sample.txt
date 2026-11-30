@@ -1,0 +1,6 @@
+MecoFax Interop-Test
+
+Diese Seite wurde von MecoFax (reines Rust) an Asterisk/spandsp gefaxt.
+Umlaute: ÄÖÜ äöü ß — Zeichen: 0123456789 @#%&*()
+
+The quick brown fox jumps over the lazy dog.

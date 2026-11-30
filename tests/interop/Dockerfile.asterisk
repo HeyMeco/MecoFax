@@ -1,0 +1,6 @@
+# Test-only peer: Asterisk with spandsp fax (res_fax_spandsp) as a "real fax machine" for interop tests.
+FROM alpine:3.21
+RUN apk add --no-cache asterisk asterisk-fax asterisk-sample-config tiff imagemagick font-dejavu \
+ && mkdir -p /fax/in /fax/out
+COPY asterisk/ /etc/asterisk/
+CMD ["asterisk", "-f", "-vvv"]
