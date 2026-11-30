@@ -1,0 +1,18 @@
+[package]
+name = "mecofax-t4"
+description = "T.4 (MH/MR) and T.6 (MMR) fax image coding for MecoFax"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror = { workspace = true }
+serde = { workspace = true }
+
+[dev-dependencies]
+rand = { workspace = true }
+# Independent CCITT decoder (pure Rust) used to cross-check the encoder.
+hayro-ccitt = "0.5"
