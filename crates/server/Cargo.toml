@@ -1,0 +1,77 @@
+[package]
+name = "mecofax"
+description = "MecoFax — web fax server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[lints]
+workspace = true
+
+[lib]
+name = "mecofax_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mecofax"
+path = "src/main.rs"
+
+[dependencies]
+mecofax-engine = { workspace = true }
+mecofax-render = { workspace = true }
+mecofax-t4 = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+futures = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
+rand = { workspace = true }
+
+# Database (pure-Rust SQLite file format engine; default features pull C code via simsimd)
+turso_core = { version = "=0.8.4", default-features = false, features = ["fs", "json", "uuid", "pure-rust-crypto"] }
+
+# HTTP server
+axum = { version = "0.8", features = ["multipart", "macros"] }
+tower = { version = "0.5", features = ["util", "limit"] }
+tower-http = { version = "0.6", features = ["compression-gzip", "compression-br", "trace", "limit", "set-header", "catch-panic"] }
+rust-embed = { version = "8", features = ["mime-guess"] }
+mime_guess = "2"
+
+# Auth / crypto (RustCrypto, pure Rust)
+argon2 = { version = "0.5", features = ["std"] }
+sha2 = "0.10"
+base64 = "0.22"
+hex = "0.4"
+
+# Time, config, CLI
+jiff = { version = "0.2", features = ["tzdb-bundle-always", "serde"] }
+toml = "0.8"
+clap = { version = "4", features = ["derive", "env"] }
+
+# Documents / formats
+pdf-writer = "0.12"
+miniz_oxide = "0.8"
+quick-xml = "0.37"
+csv = "1"
+
+# Email + webhooks over rustls with a pure-Rust crypto provider
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "logging"] }
+rustls-rustcrypto = "=0.1.0-pre.0"
+webpki-roots = "1"
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls", "webpki-roots", "hostname", "pool", "rustls-no-provider"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls-webpki-roots-no-provider", "http2"] }
+
+# Filesystem stats (statvfs) — pure Rust syscalls on Linux
+rustix = { version = "1", features = ["fs"] }
+
+[dev-dependencies]
+tempfile = "3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "stream"] }
+
+[build-dependencies]

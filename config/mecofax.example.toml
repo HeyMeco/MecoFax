@@ -1,0 +1,162 @@
+# MecoFax example configuration
+# =============================
+#
+# Everything here is optional. Settings can also be made in the web UI (stored in the
+# database). Values given in this file or by environment variables take precedence and are
+# shown read-only ("set in config file") in the UI:
+#
+#     environment (MECOFAX_*)  >  this file  >  web UI / database
+#
+# Location: `--config <path>`, `MECOFAX_CONFIG=<path>`, or /data/mecofax.toml if it exists.
+#
+# Environment variables:
+#   MECOFAX_CONFIG, MECOFAX_LISTEN, MECOFAX_DATA_DIR, MECOFAX_ADMIN_PASSWORD, MECOFAX_LOG,
+#   MECOFAX_SIMULATE, MECOFAX_FORWARD_ROOTS (comma-separated), MECOFAX_SIP_BIND,
+#   MECOFAX_PUBLIC_IP, and generically MECOFAX_<SECTION>_<KEY> for any setting below, e.g.
+#   MECOFAX_SMTP_HOST=mail.example.com, MECOFAX_SECURITY_REQUIRE_LOGIN=true,
+#   MECOFAX_FAX_RETRY_ON=busy,no_answer.
+#
+# Remove or comment out what you want to manage in the web UI instead.
+
+# ---------------------------------------------------------------------------- server
+
+# HTTP listen address of the web UI and the REST API.
+#listen = "0.0.0.0:8080"
+
+# Data directory: mecofax.db, uploads/, jobs/, faxes/, cache/.
+#data_dir = "/data"
+
+# Use the telephony simulator instead of real SIP calls (UI development, demos).
+#simulate = false
+
+# Password of the user "admin". Creates the admin user on first start (skipping the setup
+# wizard) and resets its password whenever this value changes.
+#admin_password = "change-me"
+
+# Directories that folder forwarding rules may write to (and their direct subdirectories
+# are offered in the UI). Mount your NAS shares below these.
+#forward_roots = ["/mnt"]
+
+# Log filter (tracing EnvFilter syntax), e.g. "info", "debug", "info,mecofax_server=debug".
+#log = "info"
+
+# Max size of one uploaded file in MB.
+#max_upload_mb = 50
+
+# Unsent drafts and unused uploads are deleted after this many days.
+#draft_retention_days = 7
+
+# Development only: use the built-in simple renderer instead of the real document renderer.
+#simple_renderer = false
+
+# Simulator tuning (only with simulate = true).
+#[simulator]
+#incoming_interval_secs = 240   # a fake incoming fax every ~4 minutes (0 = only on demand)
+#success_rate = 0.8             # share of simulated sends that succeed
+#seconds_per_page = 2.0
+#register_delay_ms = 1000
+#phase_secs = 1.0               # duration of dialing/ringing/negotiating phases
+# Simulator destinations: numbers ending in 666 are busy, 777 do not answer, 888 fail
+# during transfer, 999 are rejected (404).
+
+# ---------------------------------------------------------------------------- settings
+
+[general]
+#language = "de"                       # "de" or "en": cover page, header line, emails
+#station_name = "MecoFax"              # name in the header line / cover page
+#station_id = "+49 30 1234567"         # TSI/CSID, max 20 chars of [0-9+ ]
+#company = ""                          # cover page sender info
+#email = ""
+#date_format = "dd.MM.yyyy HH:mm"      # header line date (tokens yyyy yy MM dd HH mm ss)
+#time_zone = "Europe/Berlin"           # IANA time zone for header line and file names
+
+[fax]
+#ecm = true
+#max_speed = "v17_14400"               # v17_14400 v17_12000 v29_9600 v29_7200 v27ter4800 v27ter2400
+#allow_2d_compression = true           # false = MH only (troubleshooting)
+#default_resolution = "fine"           # standard | fine | super_fine
+#header_enabled = true
+# Three parts left|center|right. Placeholders: {date} {station_name} {station_id}
+# {recipient} {recipient_number} {subject} {page} {pages} {page_label}
+#header_template = "{date}  {station_name}  {station_id}|{subject}|{page_label} {page}/{pages}"
+#cover_page_default = false
+#retries = 3                           # additional attempts after the first
+#retry_interval_minutes = 5
+#retry_on = ["busy", "no_answer", "fax_error", "network"]
+#ring_timeout_seconds = 60
+#max_concurrent_sends = 1
+#default_dither = "threshold"          # threshold | floyd_steinberg | ordered
+#default_threshold = 160
+#default_fit = "contain"               # contain | width | actual
+#default_auto_rotate = true
+
+[receive]
+#enabled = true
+#answer_delay_seconds = 0              # let it ring before answering
+#reject_anonymous = false
+#blocked_numbers = ["0301234*"]        # '*' at the end = prefix wildcard
+#retention_days = 0                    # delete received faxes after N days (0 = keep; starred are kept)
+#mark_read_on_open = true
+
+[sip]
+# Changes to these transport settings take effect after a restart.
+#bind = "0.0.0.0:5060"
+#rtp_port_min = 40000
+#rtp_port_max = 40100
+#public_ip = "203.0.113.10"            # static NAT: address advertised in SIP/SDP
+#stun_server = "stun.l.google.com:19302"
+#use_rport = true
+#keepalive_secs = 30
+
+# SIP accounts defined here appear in the UI as read-only ("managed"). Repeat the block for
+# more accounts. Ids are derived from the name unless given.
+#[[sip.accounts]]
+#name = "FRITZ!Box"
+#enabled = true
+#registrar = "fritz.box"
+#outbound_proxy = "proxy.example.com:5060"
+#transport = "udp"                     # udp | tcp
+#username = "620"
+#auth_username = "620"                 # if different from username
+#password = "secret"
+#domain = "fritz.box"                  # AOR domain if different from the registrar
+#register = true
+#register_expires = 300
+#codecs = ["pcma", "pcmu"]
+#t38 = "accept"                        # off | accept | initiate
+#
+#  [[sip.accounts.numbers]]
+#  number = "4930123456"               # as delivered by the SIP server in To/Request-URI
+#  label = "Office"
+#  receive = true
+#  send = true
+#  default_send = true                 # default sender number (only one)
+#  outgoing_caller_id = "+4930123456"
+#  dial_prefix = ""
+#  station_id = "+49 30 123456"        # overrides general.station_id for this number
+#  inbox_label = "Office"              # tag applied to faxes received on this number
+#  forward_rule_ids = []
+
+[smtp]
+# Used by email forwarding and notifications. TLS uses rustls with a pure-Rust provider.
+#host = "smtp.example.com"
+#port = 587
+#security = "starttls"                 # starttls | tls | none
+#username = ""
+#password = ""
+#from = "MecoFax <fax@example.com>"
+
+[notifications]
+#email_on_send_failure = ""            # address or empty
+#email_on_send_success = ""
+#browser_notifications = true
+
+[security]
+#require_login = false                 # false = everyone is treated as the admin
+#session_days = 30                     # lifetime of "remember me" sessions
+
+[storage]
+#keep_sent_documents_days = 0          # delete sent job documents after N days (0 = keep)
+
+[ui]
+#theme = "system"                      # system | light | dark
