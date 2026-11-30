@@ -6,7 +6,7 @@ export type LiveEvent =
   | { type: 'job'; data: Job }
   | { type: 'job_progress'; data: { job_id: string; progress: Progress } }
   | { type: 'fax_receiving'; data: FaxReceiving }
-  | { type: 'fax_received'; data: Fax }
+  | { type: 'fax_received'; data: Fax & { call_id?: string } }
   | { type: 'fax_updated'; data: Fax }
   | { type: 'registration'; data: AccountStatus[] }
   | { type: 'counts'; data: Counts }
@@ -15,16 +15,31 @@ export type LiveEvent =
 
 type Handler = (e: LiveEvent) => void;
 
+/** A reception shown live: running, or briefly after it ended (with its result). */
+export type LiveReceiving = FaxReceiving & {
+  updated: number;
+  ended?: { at: number; fax_id: string; status: Fax['status']; pages: number; failure: Fax['failure'] };
+};
+
+/** How long a finished reception stays visible with its result. */
+const ENDED_LINGER_MS = { ok: 8000, partial: 20000, failed: 20000 } as const;
+/** A running reception with no update for this long is dropped (the server re-announces
+ *  running receptions every 15 s, so this only happens when it is really gone). */
+const STALE_MS = 60000;
+
 class LiveState {
   status = $state<'connecting' | 'open' | 'polling' | 'offline'>('connecting');
   registrations = $state<AccountStatus[]>([]);
   counts = $state<Counts>({ unread: 0, queued: 0, active: 0 });
   /** Active outgoing jobs keyed by id (sending/queued/retry_wait). */
   jobs = $state<Record<string, Job>>({});
-  receiving = $state<Record<string, FaxReceiving & { updated: number }>>({});
+  receiving = $state<Record<string, LiveReceiving>>({});
   lastEventAt = $state(0);
   activeJobs = $derived(Object.values(this.jobs).filter((j) => j.status === 'sending'));
-  activeReceiving = $derived(Object.values(this.receiving));
+  /** Receptions in progress. */
+  activeReceiving = $derived(Object.values(this.receiving).filter((r) => !r.ended));
+  /** Receptions in progress plus recently finished ones (with their result). */
+  receivingList = $derived(Object.values(this.receiving));
   regSummary = $derived.by((): 'ok' | 'warn' | 'bad' | 'none' => {
     const regs = this.registrations.filter((r) => r.registration.state !== 'disabled');
     if (!regs.length) return 'none';
@@ -42,7 +57,8 @@ export function onLive(fn: Handler): () => void {
   return () => handlers.delete(fn);
 }
 
-function emit(e: LiveEvent) {
+/** Applies a live event to the store and passes it on to the handlers (exported for tests). */
+export function emit(e: LiveEvent) {
   live.lastEventAt = Date.now();
   switch (e.type) {
     case 'job': {
@@ -59,15 +75,31 @@ function emit(e: LiveEvent) {
       if (j) live.jobs = { ...live.jobs, [j.id]: { ...j, status: 'sending', progress: e.data.progress } };
       break;
     }
-    case 'fax_receiving':
+    case 'fax_receiving': {
+      const cur = live.receiving[e.data.call_id];
+      if (cur?.ended) break; // a late re-announcement of a reception that already ended
       live.receiving = { ...live.receiving, [e.data.call_id]: { ...e.data, updated: Date.now() } };
       break;
+    }
     case 'fax_received': {
-      // A finished reception ends any matching receiving entry.
-      const rest = Object.fromEntries(
-        Object.entries(live.receiving).filter(([, r]) => r.caller_number !== e.data.caller_number),
-      );
-      live.receiving = rest;
+      // End the matching live entry and keep it visible for a moment with its result, so a
+      // failed reception does not just vanish. Match by call id; older servers only send
+      // the caller number.
+      const f = e.data;
+      const key =
+        (f.call_id && live.receiving[f.call_id] ? f.call_id : undefined) ??
+        Object.keys(live.receiving).find((k) => !live.receiving[k].ended && live.receiving[k].caller_number === f.caller_number);
+      if (key) {
+        const now = Date.now();
+        live.receiving = {
+          ...live.receiving,
+          [key]: {
+            ...live.receiving[key],
+            updated: now,
+            ended: { at: now, fax_id: f.id, status: f.status, pages: f.pages, failure: f.failure },
+          },
+        };
+      }
       break;
     }
     case 'registration':
@@ -178,10 +210,16 @@ export function stopLive() {
   stopPolling();
 }
 
-// Drop stale "receiving" entries (no update for 60 s).
+/** Whether a live reception entry should still be shown. */
+export function receivingVisible(r: LiveReceiving, now: number): boolean {
+  if (r.ended) return now - r.ended.at <= ENDED_LINGER_MS[r.ended.status];
+  return now - r.updated <= STALE_MS;
+}
+
+// Drop finished receptions after their linger time and running ones that went stale.
 setInterval(() => {
   const now = Date.now();
   const entries = Object.entries(live.receiving);
-  if (entries.some(([, r]) => now - r.updated > 60000))
-    live.receiving = Object.fromEntries(entries.filter(([, r]) => now - r.updated <= 60000));
-}, 10000);
+  if (entries.some(([, r]) => !receivingVisible(r, now)))
+    live.receiving = Object.fromEntries(entries.filter(([, r]) => receivingVisible(r, now)));
+}, 2000);

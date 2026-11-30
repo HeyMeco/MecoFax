@@ -4,7 +4,7 @@ import { toast } from './toast.svelte';
 import { prefs } from './prefs.svelte';
 import { app } from './app.svelte';
 import { t } from '../i18n/index.svelte';
-import { callerDisplay, jobExplanation, recipientDisplay } from '../domain';
+import { callerDisplay, jobExplanation, receptionFailureText, recipientDisplay } from '../domain';
 import { navigate } from '../router.svelte';
 
 export function notificationsSupported(): boolean {
@@ -44,10 +44,21 @@ export function installNotifier(): () => void {
     if (e.type === 'fax_received') {
       const f = e.data;
       const who = callerDisplay(f);
-      const title = f.status === 'ok' ? t('notify.faxReceived') : t('notify.faxReceivedPartial');
-      const message = t('notify.faxFrom', { who, pages: f.pages });
-      toast({ kind: 'fax', title, message, href: `/inbox/${f.id}` });
-      desktop(title, message, `/inbox/${f.id}`, `fax-${f.id}`);
+      const href = `/inbox/${f.id}`;
+      if (f.status === 'ok') {
+        const title = t('notify.faxReceived');
+        const message = t('notify.faxFrom', { who, pages: f.pages });
+        toast({ kind: 'fax', title, message, href });
+        desktop(title, message, href, `fax-${f.id}`);
+      } else {
+        // A failed or incomplete reception is an error/warning, not a "new fax".
+        const failed = f.status === 'failed';
+        const title = t(failed ? 'notify.faxRxFailed' : 'notify.faxRxPartial', { who });
+        const reason = receptionFailureText(f);
+        const message = failed ? reason : `${t('notify.faxPages', { pages: f.pages })} · ${reason}`;
+        toast({ kind: failed ? 'error' : 'warning', title, message, href });
+        desktop(title, message, href, `fax-${f.id}`);
+      }
     } else if (e.type === 'job') {
       const j = e.data;
       const prev = lastStatus.get(j.id);

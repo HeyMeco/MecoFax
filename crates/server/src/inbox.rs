@@ -1,7 +1,7 @@
 //! Received faxes: storing, persistence, contact lookup, live events.
 
 use mecofax_engine::{EngineEvent, ReceivedFax};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::compose;
 use crate::models::{Contact, ContactRef, Failure, Fax, JournalEntry, Progress};
@@ -120,6 +120,7 @@ pub async fn handle_event(st: &AppState, ev: EngineEvent) {
                 "call_id": call_id, "account_id": account_id, "caller_number": caller_number,
                 "caller_name": caller_name, "called_number": called_number,
                 "progress": {"phase": "connected"},
+                "started_at": util::now_str(),
             });
             st.receiving.lock().unwrap().insert(call_id, v.clone());
             st.events.send("fax_receiving", v);
@@ -141,8 +142,11 @@ pub async fn handle_event(st: &AppState, ev: EngineEvent) {
             st.events.send("fax_receiving", v);
         }
         EngineEvent::FaxReceived(rf) => {
-            st.receiving.lock().unwrap().remove(&rf.call_id);
-            match store_received(st, *rf).await {
+            // The entry stays until the fax is stored, so the heartbeat keeps it alive.
+            let call_id = rf.call_id.clone();
+            let stored = store_received(st, *rf).await;
+            st.receiving.lock().unwrap().remove(&call_id);
+            match stored {
                 Ok(f) => {
                     let st2 = st.clone();
                     tokio::spawn(async move { forwarding::run_rules_for_fax(&st2, &f.id).await });
@@ -249,9 +253,47 @@ pub async fn store_received(st: &AppState, rf: ReceivedFax) -> anyhow::Result<Fa
         fax_id: Some(id),
     })
     .await;
-    emit_fax(st, "fax_received", &fax);
+    // `call_id` lets the UI end exactly this live reception (two calls can come from the
+    // same number at once).
+    let mut ev = serde_json::to_value(&fax).unwrap_or_default();
+    ev["call_id"] = json!(rf.call_id);
+    st.events.send("fax_received", ev);
     st.emit_counts().await;
     Ok(fax)
+}
+
+/// While a fax is being received, the engine reports progress only at a few points (remote
+/// ID, negotiation, page start), and a page can take minutes. Re-announce every active
+/// reception regularly so the UI does not take it for stale and drop it mid-transfer;
+/// this also restores it in a freshly loaded page. Entries older than an hour are dropped
+/// (a reception that ended without a result).
+pub fn spawn_receiving_heartbeat(st: AppState) {
+    const EVERY: std::time::Duration = std::time::Duration::from_secs(15);
+    const MAX_AGE_SECS: i64 = 3600;
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = st.shutdown.cancelled() => break,
+                _ = tick.tick() => {}
+            }
+            let now = util::now();
+            let active: Vec<Value> = {
+                let mut g = st.receiving.lock().unwrap();
+                g.retain(|_, v| {
+                    v["started_at"]
+                        .as_str()
+                        .and_then(util::parse_ts)
+                        .is_none_or(|t| now.as_second() - t.as_second() < MAX_AGE_SECS)
+                });
+                g.values().cloned().collect()
+            };
+            for v in active {
+                st.events.send("fax_receiving", v);
+            }
+        }
+    });
 }
 
 /// Pages of a received fax.

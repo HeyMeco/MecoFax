@@ -2,25 +2,45 @@
   import Popover from '../ui/Popover.svelte';
   import { live } from '../stores/live.svelte';
   import { t } from '../i18n/index.svelte';
-  import { jobFraction, phaseText, recipientDisplay } from '../domain';
+  import { jobFraction, phaseText, receptionFailureText, recipientDisplay } from '../domain';
+  import type { LiveReceiving } from '../stores/live.svelte';
   import { formatNumber } from '../util/phone';
   import { ArrowUpRight, ArrowDownLeft } from '@lucide/svelte';
 
-  const count = $derived(live.activeJobs.length + live.activeReceiving.length);
+  // Running receptions first, then ones that just ended (shown briefly with their result).
+  const receptions = $derived([...live.activeReceiving, ...live.receivingList.filter((r) => r.ended)]);
+  const count = $derived(live.activeJobs.length + receptions.length);
+  const running = $derived(live.activeJobs.length + live.activeReceiving.length > 0);
   const first = $derived(live.activeJobs[0]);
-  const firstRecv = $derived(live.activeReceiving[0]);
+  const firstRecv = $derived(receptions[0]);
   const frac = $derived(first ? (jobFraction(first) ?? 0) : null);
+  const failedOnly = $derived(!running && receptions.some((r) => r.ended && r.ended.status !== 'ok'));
+
+  function who(r: LiveReceiving): string {
+    return r.caller_name || formatNumber(r.caller_number) || t('inbox.unknownCaller');
+  }
+  function rxLine(r: LiveReceiving): string {
+    if (r.ended) {
+      if (r.ended.status === 'ok') return t('rx.result.ok', { pages: r.ended.pages });
+      return `${t(`rx.result.${r.ended.status}`)} · ${receptionFailureText(r.ended)}`;
+    }
+    return r.progress.phase === 'transferring'
+      ? t('phase.receivingPage', { page: r.progress.page ?? 1 })
+      : t(`phase.${r.progress.phase}`);
+  }
 </script>
 
 {#if count > 0}
-  <Popover label={t('transfer.active', { n: count })} width="360px" buttonClass="btn ghost xfer-btn">
+  <Popover label={t('transfer.active', { n: count })} width="360px" buttonClass="btn ghost xfer-btn{failedOnly ? ' xfer-failed' : ''}">
     {#snippet trigger()}
-      <span class="pulse" aria-hidden="true"></span>
+      {#if running}<span class="pulse" aria-hidden="true"></span>{/if}
       <span class="xfer-text">
         {#if first}
           {t('transfer.sendingTo', { who: recipientDisplay(first.recipient) })}
+        {:else if firstRecv?.ended}
+          {t(firstRecv.ended.status === 'ok' ? 'transfer.receivedFrom' : 'transfer.failedFrom', { who: who(firstRecv) })}
         {:else if firstRecv}
-          {t('transfer.receivingFrom', { who: firstRecv.caller_name || formatNumber(firstRecv.caller_number) })}
+          {t('transfer.receivingFrom', { who: who(firstRecv) })}
         {/if}
       </span>
       {#if frac !== null}
@@ -41,17 +61,13 @@
             </div>
           </a>
         {/each}
-        {#each live.activeReceiving as r (r.call_id)}
-          <a class="item" href="/inbox" onclick={close}>
+        {#each receptions as r (r.call_id)}
+          <a class="item" href={r.ended ? `/inbox/${r.ended.fax_id}` : '/inbox'} onclick={close}>
             <span class="dir in"><ArrowDownLeft size={14} /></span>
             <div class="body">
-              <div class="who">{r.caller_name || formatNumber(r.caller_number) || t('inbox.unknownCaller')}</div>
-              <div class="phase">
-                {r.progress.phase === 'transferring'
-                  ? t('phase.receivingPage', { page: r.progress.page ?? 1 })
-                  : t(`phase.${r.progress.phase}`)}
-              </div>
-              <div class="progress indeterminate"><span></span></div>
+              <div class="who">{who(r)}</div>
+              <div class="phase" class:bad={r.ended?.status === 'failed'} class:warn={r.ended?.status === 'partial'}>{rxLine(r)}</div>
+              {#if !r.ended}<div class="progress indeterminate"><span></span></div>{/if}
             </div>
           </a>
         {/each}
@@ -61,6 +77,16 @@
 {/if}
 
 <style>
+  :global(.xfer-btn.xfer-failed) {
+    background: var(--danger-soft) !important;
+    color: var(--danger-soft-text) !important;
+  }
+  .phase.bad {
+    color: var(--danger);
+  }
+  .phase.warn {
+    color: var(--warning);
+  }
   :global(.xfer-btn) {
     gap: 8px !important;
     padding: 0 10px !important;

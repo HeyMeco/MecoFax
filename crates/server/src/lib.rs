@@ -135,6 +135,7 @@ pub async fn start(cfg: Config, opts: StartOptions) -> anyhow::Result<RunningApp
     jobs::recover(&st).await?;
     jobs::spawn_scheduler(st.clone());
     maintenance::spawn(st.clone());
+    inbox::spawn_receiving_heartbeat(st.clone());
 
     let app = api::router(st.clone()).layer(
         tower::ServiceBuilder::new()

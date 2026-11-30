@@ -27,6 +27,36 @@ async fn incoming(t: &mut TestApp, caller: &str, pages: u32) -> Value {
         .clone()
 }
 
+/// The live `fax_received` event names the call it ends, so the UI can close exactly that
+/// reception (two calls can come from the same number at the same time).
+#[tokio::test]
+async fn fax_received_event_carries_call_id() {
+    let mut t = TestApp::with_admin().await;
+    t.add_account().await;
+    let mut events = t.state().events.subscribe();
+    let f = incoming(&mut t, "+49301234567", 1).await;
+    let mut receiving_ids = std::collections::HashSet::new();
+    let received = loop {
+        let e = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+            .await
+            .expect("event")
+            .expect("recv");
+        match e.name {
+            "fax_receiving" => {
+                receiving_ids.insert(e.data["call_id"].as_str().unwrap().to_string());
+                assert!(e.data["started_at"].is_string(), "{}", e.data);
+            }
+            "fax_received" => break e.data,
+            _ => {}
+        }
+    };
+    assert_eq!(received["id"], f["id"]);
+    let call_id = received["call_id"].as_str().expect("call_id").to_string();
+    assert!(receiving_ids.contains(&call_id), "{call_id} not in {receiving_ids:?}");
+    // the live entry is gone once the fax is stored
+    assert!(t.state().receiving.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn incoming_fax_inbox_actions() {
     let mut t = TestApp::with_admin().await;

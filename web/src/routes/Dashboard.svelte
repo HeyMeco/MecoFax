@@ -6,7 +6,7 @@
   import { app } from '../lib/stores/app.svelte';
   import { notificationPermission, requestNotifications } from '../lib/stores/notifier.svelte';
   import { t, fmtSmart, fmtDate } from '../lib/i18n/index.svelte';
-  import { callerDisplay, recipientDisplay, jobFraction, phaseText, jobExplanation, regTone } from '../lib/domain';
+  import { callerDisplay, recipientDisplay, jobFraction, phaseText, jobExplanation, regTone, receptionFailureText } from '../lib/domain';
   import { formatNumber } from '../lib/util/phone';
   import { debounce } from '../lib/util/keys';
   import StatusBadge from '../lib/ui/StatusBadge.svelte';
@@ -119,22 +119,30 @@
         <h2>{t('dash.active')}</h2>
         <a href="/outbox" class="more">{t('dash.toOutbox')} <ArrowRight size={14} /></a>
       </header>
-      {#if active.length === 0 && live.activeReceiving.length === 0}
+      {#if active.length === 0 && live.receivingList.length === 0}
         <p class="muted quiet">{t('dash.noActive')}</p>
       {:else}
         <ul class="active">
-          {#each live.activeReceiving as r (r.call_id)}
+          {#each live.receivingList as r (r.call_id)}
             <li>
               <span class="dir in"><ArrowDownLeft size={14} /></span>
               <div class="a-body">
                 <div class="a-top">
                   <strong>{r.caller_name || formatNumber(r.caller_number) || t('inbox.unknownCaller')}</strong>
-                  <span class="badge info">{t('dash.receiving')}</span>
+                  {#if r.ended}
+                    <span class="badge {r.ended.status === 'ok' ? 'success' : r.ended.status === 'partial' ? 'warning' : 'danger'}">{t(`rx.result.${r.ended.status}`, { pages: r.ended.pages })}</span>
+                  {:else}
+                    <span class="badge info">{t('dash.receiving')}</span>
+                  {/if}
                 </div>
                 <div class="muted small">
-                  {r.progress.phase === 'transferring' ? t('phase.receivingPage', { page: r.progress.page ?? 1 }) : t(`phase.${r.progress.phase}`)}
+                  {#if r.ended}
+                    {#if r.ended.status !== 'ok'}{receptionFailureText(r.ended)} · {/if}<a href="/inbox/{r.ended.fax_id}">{t('rx.open')}</a>
+                  {:else}
+                    {r.progress.phase === 'transferring' ? t('phase.receivingPage', { page: r.progress.page ?? 1 }) : t(`phase.${r.progress.phase}`)}
+                  {/if}
                 </div>
-                <div class="progress indeterminate"><span></span></div>
+                {#if !r.ended}<div class="progress indeterminate"><span></span></div>{/if}
               </div>
             </li>
           {/each}

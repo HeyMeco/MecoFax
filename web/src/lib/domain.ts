@@ -33,6 +33,13 @@ export function failureText(code: string | null | undefined, fallback?: string):
   };
 }
 
+/** Why a received fax failed or is incomplete, phrased for the receiving side. */
+export function receptionFailureText(f: Pick<Fax, 'failure'>): string {
+  const code = f.failure?.code;
+  if (code === 'no_remote_fax') return t('rxfail.no_remote_fax');
+  return failureText(code, f.failure?.message).title;
+}
+
 /** Explanation of an attempt result, using the detailed fax_error code when available. */
 export function attemptText(a: Attempt): FailureText {
   if (!a.result) return { title: t('job.attemptRunning'), hint: '' };
