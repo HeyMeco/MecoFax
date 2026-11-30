@@ -93,6 +93,7 @@
 [receive]
 #enabled = true
 #answer_delay_seconds = 0              # let it ring before answering
+#answer_tone = false                   # play the CED answer tone; leave off behind a FRITZ!Box
 #reject_anonymous = false
 #blocked_numbers = ["0301234*"]        # '*' at the end = prefix wildcard
 #retention_days = 0                    # delete received faxes after N days (0 = keep; starred are kept)

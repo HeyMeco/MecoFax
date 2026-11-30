@@ -154,6 +154,8 @@ export const settingsEn = {
   'set.recv.enabledDesc': 'When off, incoming calls are not answered.',
   'set.recv.answerDelay': 'Answer after',
   'set.recv.answerDelayHelp': 'Let it ring a little before answering, e.g. if a phone shares the number.',
+  'set.recv.answerTone': 'Play answer tone (CED)',
+  'set.recv.answerToneDesc': 'Leave off behind a FRITZ!Box: the tone makes it take over the call, and some senders then never start. Turn on only if a sender needs the tone.',
   'set.recv.markRead': 'Mark as read when opened',
   'set.recv.markReadDesc': 'Otherwise faxes stay unread until you mark them.',
   'set.recv.blockTitle': 'Blocking',

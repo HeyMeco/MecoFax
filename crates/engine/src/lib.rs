@@ -17,6 +17,11 @@ pub struct FaxOptions {
     pub max_speed: MaxSpeed,
     /// Allow MMR/MR compression (else MH only) — for troubleshooting.
     pub allow_2d_compression: bool,
+    /// Receiving: play the 2100 Hz answer tone (CED) before the first DIS. Off by default:
+    /// CED is optional in T.30, and a FRITZ!Box that hears it from an IP phone takes over
+    /// the call for T.38 in a way that some senders never recover from.
+    #[serde(default)]
+    pub answer_tone: bool,
 }
 
 /// A fax to send.

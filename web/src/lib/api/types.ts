@@ -81,6 +81,7 @@ export interface Settings {
   receive: {
     enabled: boolean;
     answer_delay_seconds: number;
+    answer_tone: boolean;
     reject_anonymous: boolean;
     blocked_numbers: string[];
     retention_days: number;

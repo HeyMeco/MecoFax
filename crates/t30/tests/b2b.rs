@@ -779,7 +779,7 @@ fn receiver_no_caller() {
 #[test]
 fn remote_goes_silent() {
     // The receiver stops transmitting after the DIS: the sender never sees CFR.
-    let imp = Impair { mute_from: [None, Some(5_000)], ..Default::default() };
+    let imp = Impair { mute_from: [None, Some(6_800)], ..Default::default() };
     let sim = run_pair(cfg(Role::Sender, "1"), cfg(Role::Receiver, "2"), pages(1, Resolution::Fine), imp, 15);
     let o = sim.outcome(0);
     assert_eq!(o.error, Some(FaxError::NoResponse));
@@ -790,8 +790,8 @@ fn remote_goes_silent() {
 fn remote_silent_after_page() {
     let mut r = cfg(Role::Receiver, "2");
     r.ecm = false;
-    // mute the receiver after CFR (roughly at 12 s): MPS goes unanswered.
-    let imp = Impair { mute_from: [None, Some(12_000)], ..Default::default() };
+    // mute the receiver after CFR (roughly at 14 s): MPS goes unanswered.
+    let imp = Impair { mute_from: [None, Some(13_800)], ..Default::default() };
     let sim = run_pair(cfg(Role::Sender, "1"), r, pages(2, Resolution::Fine), imp, 16);
     let o = sim.outcome(0);
     assert_eq!(o.error, Some(FaxError::NoResponse), "{o:?}");
@@ -889,7 +889,8 @@ fn notifications_order() {
 fn command_sequences() {
     let sim = run_pair(cfg(Role::Sender, "1"), cfg(Role::Receiver, "2"), pages(1, Resolution::Fine), Impair::default(), 22);
     let rx = &sim.nodes[1].commands;
-    assert_eq!(rx[0], Command::Silence { ms: 200 });
+    // T.30: 1.8 to 2.5 s of silence after answering, before CED
+    assert_eq!(rx[0], Command::Silence { ms: 2000 });
     assert_eq!(rx[1], Command::SendTone(Tone::Ced));
     assert_eq!(rx[2], Command::Silence { ms: 75 });
     assert!(matches!(&rx[3], Command::SendHdlc { frames } if frames.len() == 2 && frames[0][2] == 0x40 && frames[1][2] == 0x80));

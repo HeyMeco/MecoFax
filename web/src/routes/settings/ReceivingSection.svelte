@@ -29,6 +29,7 @@
       </div>
     </Field>
   </div>
+  <Switch bind:checked={d.receive.answer_tone} label={t('set.recv.answerTone')} description={t('set.recv.answerToneDesc')} disabled={isManaged('receive.answer_tone') || !d.receive.enabled} />
   <Switch bind:checked={d.receive.mark_read_on_open} label={t('set.recv.markRead')} description={t('set.recv.markReadDesc')} disabled={isManaged('receive.mark_read_on_open')} />
 </Section>
 

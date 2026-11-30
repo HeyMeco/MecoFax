@@ -73,6 +73,12 @@ pub struct Config {
     pub send_cng: bool,
     /// Overall timeout T1 (ms) waiting for the remote fax to appear (35 s by spec).
     pub t1_ms: u64,
+    /// Receiving: silence after the call is answered before CED. T.30 asks for 1.8 to
+    /// 2.5 s; some senders never respond when the answer tone starts right away.
+    pub answer_silence_ms: u32,
+    /// Receiving: send CED before the first DIS. Turned off when the session is restarted
+    /// on another transport (T.38 switch), where the caller already heard it.
+    pub send_ced: bool,
     /// Page coder/decoder. Defaults to [`T4Codec`] (`mecofax_t4`); tests can inject their
     /// own.
     pub codec: Arc<dyn PageCodec>,
@@ -89,6 +95,8 @@ impl Config {
             accept_resolutions: vec![Resolution::Standard, Resolution::Fine, Resolution::SuperFine],
             send_cng: true,
             t1_ms: 35_000,
+            answer_silence_ms: 2000,
+            send_ced: true,
             codec: Arc::new(T4Codec),
         }
     }

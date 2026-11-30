@@ -944,15 +944,18 @@ impl Session {
         let dis = self.frame(Fcf::Dis, true, self.local_dis().to_fif());
         self.r.last_resp = vec![csi.clone(), dis.clone()];
         self.r.last_then = St::WaitDcs;
-        self.transmit(
-            vec![
-                Command::Silence { ms: 200 },
-                Command::SendTone(Tone::Ced),
-                Self::silence(),
-                Self::hdlc(vec![csi, dis]),
-            ],
-            St::WaitDcs,
-        );
+        let mut cmds = Vec::new();
+        if self.cfg.answer_silence_ms > 0 {
+            cmds.push(Command::Silence {
+                ms: self.cfg.answer_silence_ms,
+            });
+        }
+        if self.cfg.send_ced {
+            cmds.push(Command::SendTone(Tone::Ced));
+        }
+        cmds.push(Self::silence());
+        cmds.push(Self::hdlc(vec![csi, dis]));
+        self.transmit(cmds, St::WaitDcs);
     }
 
     fn r_respond(&mut self, frames: Vec<Vec<u8>>, then: St) {

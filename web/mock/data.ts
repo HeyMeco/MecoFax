@@ -98,6 +98,7 @@ export function defaultSettings(): Settings {
     receive: {
       enabled: true,
       answer_delay_seconds: 0,
+      answer_tone: false,
       reject_anonymous: false,
       blocked_numbers: ['0900*', '+49 180 5123456'],
       retention_days: 0,

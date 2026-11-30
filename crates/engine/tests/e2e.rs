@@ -13,7 +13,7 @@ impl IncomingPolicy for AcceptAll {
 }
 
 fn opts(id: &str) -> FaxOptions {
-    FaxOptions { station_id: id.into(), ecm: true, max_speed: MaxSpeed::V17_14400, allow_2d_compression: true }
+    FaxOptions { station_id: id.into(), ecm: true, max_speed: MaxSpeed::V17_14400, allow_2d_compression: true, answer_tone: true }
 }
 
 fn account(id: &str, user: &str, peer_port: u16, t38: T38Mode) -> AccountConfig {

@@ -356,6 +356,7 @@ pub(crate) fn t30_config(role: Role, o: &FaxOptions) -> Config {
     } else {
         vec![Compression::MH]
     };
+    cfg.send_ced = o.answer_tone;
     cfg
 }
 
@@ -413,14 +414,22 @@ pub(crate) async fn run_session(
 ) -> SessionEnd {
     let epoch = Instant::now();
     let now_ms = || epoch.elapsed().as_millis() as u64;
-    let new_session = || {
+    let make_session = |cfg: Config| {
         Session::new(
-            cfg.clone(),
+            cfg,
             pages.map(|p| Box::new(PageList(p.clone())) as Box<dyn mecofax_t30::Document>),
         )
     };
+    // A session restarted on another transport mid-call does not answer again: the caller
+    // already got the silence and CED, so go straight to DIS.
+    let new_session = || {
+        let mut c = cfg.clone();
+        c.send_ced = false;
+        c.answer_silence_ms = 0;
+        make_session(c)
+    };
 
-    let mut session = new_session();
+    let mut session = make_session(cfg.clone());
     let mut fe = if let Some(ch) = call.t38() {
         info.transport = Some(Transport::T38);
         FrontEnd::T38(Box::new(T38FrontEnd::new(ch.params.clone())))

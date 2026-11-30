@@ -87,6 +87,7 @@ Settings = {
   "receive": {
     "enabled": true,
     "answer_delay_seconds": 0,          // let it ring before answering
+    "answer_tone": false,               // play CED before the handshake (leave off behind a FRITZ!Box)
     "reject_anonymous": false,
     "blocked_numbers": ["0301234*"],    // '*' suffix wildcard
     "retention_days": 0,                // auto-delete received faxes after N days (0 = keep)

@@ -439,6 +439,7 @@ pub fn fax_options(
         ecm: ecm.unwrap_or(s.fax.ecm),
         max_speed: serde_json::from_value(json!(speed)).unwrap_or_default(),
         allow_2d_compression: s.fax.allow_2d_compression,
+        answer_tone: s.receive.answer_tone,
     }
 }
 

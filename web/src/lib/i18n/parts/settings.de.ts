@@ -155,6 +155,8 @@ export const settingsDe: Record<keyof typeof settingsEn, string> = {
   'set.recv.enabledDesc': 'Wenn aus, werden eingehende Anrufe nicht angenommen.',
   'set.recv.answerDelay': 'Annehmen nach',
   'set.recv.answerDelayHelp': 'Vor der Annahme kurz klingeln lassen, z. B. wenn sich ein Telefon die Nummer teilt.',
+  'set.recv.answerTone': 'Antwortton (CED) senden',
+  'set.recv.answerToneDesc': 'Hinter einer FRITZ!Box ausgeschaltet lassen: Der Ton lässt sie den Anruf übernehmen, und manche Absender starten dann nie. Nur einschalten, wenn ein Absender den Ton benötigt.',
   'set.recv.markRead': 'Beim Öffnen als gelesen markieren',
   'set.recv.markReadDesc': 'Sonst bleiben Faxe ungelesen, bis Sie sie markieren.',
   'set.recv.blockTitle': 'Sperren',

@@ -100,6 +100,9 @@ impl Default for Fax {
 pub struct Receive {
     pub enabled: bool,
     pub answer_delay_seconds: u32,
+    /// Play the answer tone (CED) before the fax handshake. Off by default, see
+    /// `mecofax_engine::FaxOptions::answer_tone`.
+    pub answer_tone: bool,
     pub reject_anonymous: bool,
     pub blocked_numbers: Vec<String>,
     pub retention_days: u32,
@@ -110,6 +113,7 @@ impl Default for Receive {
         Receive {
             enabled: true,
             answer_delay_seconds: 0,
+            answer_tone: false,
             reject_anonymous: false,
             blocked_numbers: vec![],
             retention_days: 0,
