@@ -83,6 +83,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mecofax-t38"
+version = "0.1.0"
+dependencies = [
+ "mecofax-dsp",
+ "mecofax-t30",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
 name = "mecofax-t4"
 version = "0.1.0"
 dependencies = [

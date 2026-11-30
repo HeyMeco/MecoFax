@@ -1,0 +1,15 @@
+[package]
+name = "mecofax-t38"
+description = "T.38 IFP/UDPTL and a T.38 front-end for the MecoFax T.30 engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+mecofax-t30 = { workspace = true }
+mecofax-dsp = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
