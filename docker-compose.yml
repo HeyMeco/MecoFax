@@ -1,0 +1,29 @@
+# MecoFax — docker compose up -d   →  http://<host>:8080
+services:
+  mecofax:
+    image: mecofax:latest
+    build: .
+    container_name: mecofax
+    restart: unless-stopped
+    # Host networking is strongly recommended for SIP/RTP: no NAT between MecoFax and your
+    # FRITZ!Box/PBX, and the RTP port range just works. (Linux hosts only.)
+    network_mode: host
+    # Without host networking, remove the line above and use these instead — then set
+    # MECOFAX_PUBLIC_IP to the Docker host's LAN IP so SIP/SDP advertise a reachable address:
+    # ports:
+    #   - "8080:8080"
+    #   - "5060:5060/udp"
+    #   - "40000-40100:40000-40100/udp"
+    environment:
+      TZ: Europe/Berlin
+      # MECOFAX_LISTEN: "0.0.0.0:8080"
+      # MECOFAX_SIP_BIND: "0.0.0.0:5060"   # use another port if 5060 is taken on the host
+      # MECOFAX_PUBLIC_IP: "192.168.178.20"
+      # MECOFAX_ADMIN_PASSWORD: "change-me" # optional: preset the admin password
+      # MECOFAX_LOG: "info,mecofax_sip=debug"
+    # The image runs as uid 65532 (distroless "nonroot"): make ./data and ./faxes writable for it,
+    # e.g. `mkdir -p data faxes && sudo chown 65532:65532 data faxes`.
+    volumes:
+      - ./data:/data                 # database, documents, optional mecofax.toml
+      - ./faxes:/mnt/faxes           # target for "save to folder" forwarding rules
+      # - /mnt/nas/fax:/mnt/nas       # any other mount under /mnt can be chosen in the UI
