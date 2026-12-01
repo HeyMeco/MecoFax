@@ -347,6 +347,7 @@ pub(crate) fn t30_config(role: Role, o: &FaxOptions) -> Config {
     let mut cfg = Config::new(role, o.station_id.clone());
     cfg.ecm = o.ecm;
     cfg.max_speed = o.max_speed;
+    cfg.v8_enabled = o.ecm && o.max_speed.allows_v34();
     cfg.compressions = if o.allow_2d_compression {
         if o.ecm {
             vec![Compression::MMR, Compression::MR, Compression::MH]
@@ -358,6 +359,41 @@ pub(crate) fn t30_config(role: Role, o: &FaxOptions) -> Config {
     };
     cfg.send_ced = o.answer_tone;
     cfg
+}
+
+/// Adjust a T.30 session configuration for a negotiated T.38 channel.
+/// * Version 3 + V.34 allowed: enable V.8 (`v8-ansam`) and cap speed to `params.max_bit_rate`.
+/// * Version < 3 (e.g. T.38 v0 / FRITZ!Box / Asterisk): disable V.8 and cap speed to V.17 14400.
+fn t38_session_config(base: &Config, params: &mecofax_t38::T38Params, restarted: bool) -> Config {
+    let mut c = base.clone();
+    if params.version >= 3 && base.v34_allowed() {
+        let cap = c.max_speed.max_bit_rate().min(params.max_bit_rate);
+        c.max_speed = MaxSpeed::from_v34_bit_rate(cap);
+        c.v8_enabled = true;
+        // T.38 v3 receiver emits `v8-ansam` immediately after switch to trigger V.8 CM.
+        c.send_ced = true;
+        if restarted {
+            c.answer_silence_ms = 0;
+        }
+    } else {
+        c.v8_enabled = false;
+        if c.max_speed.allows_v34() {
+            c.max_speed = MaxSpeed::V17_14400;
+        }
+        if restarted {
+            c.send_ced = false;
+            c.answer_silence_ms = 0;
+        }
+    }
+    c
+}
+
+fn t38_offer_rate(cfg: &Config) -> u32 {
+    if cfg.v34_allowed() {
+        cfg.max_speed.max_bit_rate()
+    } else {
+        cfg.max_speed.max_bit_rate().min(14400)
+    }
 }
 
 pub(crate) enum SessionEnd {
@@ -420,16 +456,15 @@ pub(crate) async fn run_session(
             pages.map(|p| Box::new(PageList(p.clone())) as Box<dyn mecofax_t30::Document>),
         )
     };
-    // A session restarted on another transport mid-call does not answer again: the caller
-    // already got the silence and CED, so go straight to DIS.
-    let new_session = || {
+    // A session restarted on audio mid-call does not answer again: the caller already got
+    // the silence and CED, so go straight to DIS.
+    let new_audio_session = || {
         let mut c = cfg.clone();
         c.send_ced = false;
         c.answer_silence_ms = 0;
         make_session(c)
     };
 
-    let mut session = make_session(cfg.clone());
     let mut fe = if let Some(ch) = call.t38() {
         info.transport = Some(Transport::T38);
         FrontEnd::T38(Box::new(T38FrontEnd::new(ch.params.clone())))
@@ -437,18 +472,24 @@ pub(crate) async fn run_session(
         info.transport = Some(Transport::G711);
         FrontEnd::Audio(Box::new(AudioFrontEnd::new()))
     };
-    session.start(now_ms());
 
     // Whether we still may/should try to initiate a T.38 switch ourselves.
     let mut want_t38 = matches!(t38_mode, T38Mode::Initiate) && matches!(fe, FrontEnd::Audio(_));
     if want_t38 && cfg.role == Role::Receiver {
         // As the answering side we initiate right away (like a T.38 gateway would on CED).
         want_t38 = false;
-        if try_switch_t38(call).await {
+        if try_switch_t38(call, t38_offer_rate(&cfg)).await {
             fe = FrontEnd::T38(Box::new(T38FrontEnd::new(call.t38().unwrap().params.clone())));
             info.transport = Some(Transport::T38);
         }
     }
+
+    let mut session = if let Some(ch) = call.t38() {
+        make_session(t38_session_config(&cfg, &ch.params, false))
+    } else {
+        make_session(cfg.clone())
+    };
+    session.start(now_ms());
 
     let mut audio_tick = tokio::time::interval(Duration::from_millis(20));
     audio_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Burst);
@@ -545,10 +586,11 @@ pub(crate) async fn run_session(
             Wake::Call(CallEvent::SwitchedToT38) => {
                 info!("remote switched the call to T.38; restarting T.30 session on T.38");
                 if let Some(ch) = call.t38() {
-                    fe = FrontEnd::T38(Box::new(T38FrontEnd::new(ch.params.clone())));
+                    let params = ch.params.clone();
+                    fe = FrontEnd::T38(Box::new(T38FrontEnd::new(params.clone())));
                     info.transport = Some(Transport::T38);
                     want_t38 = false;
-                    session = new_session();
+                    session = make_session(t38_session_config(&cfg, &params, true));
                     session.start(now_ms());
                 }
                 continue;
@@ -566,7 +608,7 @@ pub(crate) async fn run_session(
                 info!("remote switched the call back to audio; restarting T.30 session on G.711");
                 fe = FrontEnd::Audio(Box::new(AudioFrontEnd::new()));
                 info.transport = Some(Transport::G711);
-                session = new_session();
+                session = new_audio_session();
                 session.start(now_ms());
                 continue;
             }
@@ -598,14 +640,18 @@ pub(crate) async fn run_session(
         for ev in events {
             if want_t38
                 && cfg.role == Role::Sender
-                && matches!(ev, Event::ToneDetected(Tone::Ced) | Event::HdlcFrame { .. })
+                && matches!(
+                    ev,
+                    Event::ToneDetected(Tone::Ced | Tone::Ansam) | Event::HdlcFrame { .. }
+                )
             {
                 want_t38 = false;
-                if try_switch_t38(call).await {
+                if try_switch_t38(call, t38_offer_rate(&cfg)).await {
                     info!("switched to T.38 (initiated by us); restarting T.30 session");
-                    fe = FrontEnd::T38(Box::new(T38FrontEnd::new(call.t38().unwrap().params.clone())));
+                    let params = call.t38().unwrap().params.clone();
+                    fe = FrontEnd::T38(Box::new(T38FrontEnd::new(params.clone())));
                     info.transport = Some(Transport::T38);
-                    session = new_session();
+                    session = make_session(t38_session_config(&cfg, &params, true));
                     session.start(now_ms());
                     break;
                 }
@@ -620,8 +666,10 @@ pub(crate) async fn run_session(
     }
 }
 
-async fn try_switch_t38(call: &mut Call) -> bool {
-    match tokio::time::timeout(Duration::from_secs(5), call.request_t38()).await {
+async fn try_switch_t38(call: &mut Call, max_bit_rate: u32) -> bool {
+    match tokio::time::timeout(Duration::from_secs(5), call.request_t38_with_rate(max_bit_rate))
+        .await
+    {
         Ok(Ok(())) if call.t38().is_some() => true,
         Ok(Ok(())) => false,
         Ok(Err(e)) => {

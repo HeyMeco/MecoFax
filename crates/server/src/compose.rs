@@ -74,15 +74,7 @@ pub fn validate_options(o: &DraftOptions) -> Vec<(&'static str, &'static str)> {
         e.push(("options.contrast", "out_of_range"));
     }
     if let Some(s) = &o.max_speed
-        && ![
-            "v17_14400",
-            "v17_12000",
-            "v29_9600",
-            "v29_7200",
-            "v27ter4800",
-            "v27ter2400",
-        ]
-        .contains(&s.as_str())
+        && !crate::settings::VALID_MAX_SPEEDS.contains(&s.as_str())
     {
         e.push(("options.max_speed", "invalid"));
     }

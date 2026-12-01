@@ -65,7 +65,7 @@ Settings = {
   },
   "fax": {
     "ecm": true,
-    "max_speed": "v17_14400" | "v17_12000" | "v29_9600" | "v29_7200" | "v27ter4800" | "v27ter2400",
+    "max_speed": "v34_33600" | "v34_31200" | "v34_28800" | "v34_26400" | "v34_24000" | "v34_21600" | "v34_19200" | "v34_16800" | "v34_14400" | "v17_14400" | "v17_12000" | "v29_9600" | "v29_7200" | "v27ter4800" | "v27ter2400",
     "allow_2d_compression": true,
     "default_resolution": "standard" | "fine" | "super_fine",
     "header_enabled": true,

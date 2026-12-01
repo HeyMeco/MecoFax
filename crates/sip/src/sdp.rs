@@ -452,13 +452,12 @@ pub const OUR_MAX_DATAGRAM: u32 = 400;
 pub const OUR_MAX_BUFFER: u32 = 2000;
 /// Highest T.38 version we offer or accept in an answer.
 ///
-/// Version 0 is the only one with a single wire format. For versions 1-3, T.38
-/// Corrigendum 1 added an extension bit to the IFP `field-type`, but much deployed gear
-/// (e.g. AVM FRITZ!Box, and Wireshark by default) keeps the 1998 layout while
-/// advertising version 1. A peer like that misreads our `hdlc-fcs-OK`
-/// as `hdlc-sig-end` and drops every frame. Answering with version 0 (allowed: the
-/// answerer may lower the version) avoids that ambiguity.
-pub const OUR_MAX_T38_VERSION: u8 = 0;
+/// Version 3 is used exclusively when negotiating V.34 (Super G3, `T38MaxBitRate > 14400`)
+/// with a version-3 peer. For non-V.34 sessions (`version < 3` or `T38MaxBitRate <= 14400`),
+/// we negotiate version 0 so that deployed gear such as AVM FRITZ!Box (which advertises
+/// version 1 or 3 at <= 14400 bit/s while encoding the 1998 v0 IFP layout) interoperates
+/// without IFP field-type ambiguity.
+pub const OUR_MAX_T38_VERSION: u8 = 3;
 
 fn flag_value(v: Option<&str>) -> bool {
     match v {
@@ -514,11 +513,18 @@ pub fn parse_t38(m: &Media) -> T38Params {
     }
 }
 
-/// Our T.38 offer parameters.
-pub fn t38_offer_params() -> T38Params {
+/// Our T.38 offer parameters for a given maximum bit rate (2400..=33600).
+/// Offers version 3 when `max_bit_rate > 14400` (V.34 Super G3), and version 0 otherwise.
+pub fn t38_offer_params_for(max_bit_rate: u32) -> T38Params {
+    let max_bit_rate = max_bit_rate.clamp(2400, 33600);
+    let version = if max_bit_rate > 14400 {
+        OUR_MAX_T38_VERSION
+    } else {
+        0
+    };
     T38Params {
-        version: OUR_MAX_T38_VERSION,
-        max_bit_rate: 14400,
+        version,
+        max_bit_rate,
         rate_management: RateManagement::TransferredTcf,
         max_buffer: OUR_MAX_BUFFER,
         max_datagram: OUR_MAX_DATAGRAM,
@@ -527,13 +533,26 @@ pub fn t38_offer_params() -> T38Params {
     }
 }
 
-/// Answer a remote T.38 offer. Returns (parameters to put into our answer SDP,
-/// parameters for the session = what the front-end uses for sending).
-pub fn t38_answer(remote: &T38Params) -> (T38Params, T38Params) {
-    // No effect while OUR_MAX_T38_VERSION is 0, but correct if it is ever raised.
-    #[allow(clippy::unnecessary_min_or_max)]
-    let version = remote.version.min(OUR_MAX_T38_VERSION);
-    let max_bit_rate = remote.max_bit_rate.clamp(2400, 14400);
+/// Our default T.38 offer parameters (version 3, up to 33,600 bit/s).
+pub fn t38_offer_params() -> T38Params {
+    t38_offer_params_for(33600)
+}
+
+/// Answer a remote T.38 offer with a local maximum bit-rate cap. Returns (parameters to put
+/// into our answer SDP, parameters for the session = what the front-end uses for sending).
+pub fn t38_answer_for(remote: &T38Params, local_max_bit_rate: u32) -> (T38Params, T38Params) {
+    let v34 = remote.version >= 3 && remote.max_bit_rate > 14400 && local_max_bit_rate > 14400;
+    let version = if v34 {
+        remote.version.min(OUR_MAX_T38_VERSION)
+    } else {
+        0
+    };
+    let cap = if v34 {
+        local_max_bit_rate.clamp(2400, 33600)
+    } else {
+        local_max_bit_rate.clamp(2400, 14400)
+    };
+    let max_bit_rate = remote.max_bit_rate.clamp(2400, cap);
     let ours = T38Params {
         version,
         max_bit_rate,
@@ -547,10 +566,25 @@ pub fn t38_answer(remote: &T38Params) -> (T38Params, T38Params) {
     (ours, session)
 }
 
+/// Answer a remote T.38 offer. Returns (parameters to put into our answer SDP,
+/// parameters for the session = what the front-end uses for sending).
+pub fn t38_answer(remote: &T38Params) -> (T38Params, T38Params) {
+    t38_answer_for(remote, 33600)
+}
+
 /// Session parameters from our side's and the remote side's declarations.
 pub fn session_params(ours: &T38Params, remote: &T38Params) -> T38Params {
+    let v34 = ours.version >= 3
+        && remote.version >= 3
+        && ours.max_bit_rate > 14400
+        && remote.max_bit_rate > 14400;
+    let version = if v34 {
+        ours.version.min(remote.version).min(3)
+    } else {
+        0
+    };
     T38Params {
-        version: ours.version.min(remote.version).min(3),
+        version,
         max_bit_rate: ours.max_bit_rate.min(remote.max_bit_rate),
         rate_management: remote.rate_management,
         // for sending we must respect what the remote accepts

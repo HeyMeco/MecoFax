@@ -87,6 +87,10 @@ pub struct Session {
     remote_id: Option<String>,
     negotiated: Option<Negotiated>,
     error: Option<FaxError>,
+    /// True once V.8 + V.34 startup has completed (T.30 Annex F mode).
+    v34_mode: bool,
+    /// Currently negotiated V.34 primary channel modulation.
+    v34_mod: Option<Modulation>,
     s: SenderCtx,
     r: ReceiverCtx,
 }
@@ -110,6 +114,17 @@ enum St {
     Init,
     /// Waiting for our transmit commands to complete, then `after_tx` is entered.
     Tx,
+    // ---- V.8 / V.34 startup
+    /// Sender sent V.8 CM after ANSam, waiting for JM (or legacy DIS).
+    SWaitV8Jm,
+    /// Receiver is transmitting answer silence / ANSam while listening for V.8 CM.
+    RWaitV8Cm,
+    /// Receiver sent V.8 JM, waiting for CJ.
+    RWaitV8Cj,
+    /// Both sides started V.34 Phase 2/3, waiting for `Event::V34Ready`.
+    WaitV34Ready,
+    /// Pseudo state: after `V34RateStepDown` completes, resend missing ECM frames.
+    V34ResendBlock,
     // ---- sender
     WaitDis,
     WaitTrainResp,
@@ -180,13 +195,32 @@ struct ReceiverCtx {
 
 fn max_speed_index(m: MaxSpeed) -> usize {
     match m {
-        MaxSpeed::V17_14400 => 0,
+        MaxSpeed::V34_33600
+        | MaxSpeed::V34_31200
+        | MaxSpeed::V34_28800
+        | MaxSpeed::V34_26400
+        | MaxSpeed::V34_24000
+        | MaxSpeed::V34_21600
+        | MaxSpeed::V34_19200
+        | MaxSpeed::V34_16800
+        | MaxSpeed::V34_14400
+        | MaxSpeed::V17_14400 => 0,
         MaxSpeed::V17_12000 => 1,
         MaxSpeed::V29_9600 => 4,
         MaxSpeed::V29_7200 => 5,
         MaxSpeed::V27ter4800 => 6,
         MaxSpeed::V27ter2400 => 7,
     }
+}
+
+fn v34_fallback_from(start: Modulation) -> Vec<Modulation> {
+    let mut mods = vec![start];
+    let mut cur = start;
+    while let Some(next) = cur.v34_step_down() {
+        mods.push(next);
+        cur = next;
+    }
+    mods
 }
 
 fn fallback_index(m: Modulation) -> usize {
@@ -213,6 +247,8 @@ impl Session {
             remote_id: None,
             negotiated: None,
             error: None,
+            v34_mode: false,
+            v34_mod: None,
             s: SenderCtx::default(),
             r: ReceiverCtx { slots: vec![None; 256], ..Default::default() },
         }
@@ -253,7 +289,7 @@ impl Session {
                 Command::Receive(_) | Command::Finished | Command::SendTone(Tone::Cng) => {}
                 _ => self.tx_pending += 1,
             }
-            if let Command::SendHdlc { frames } = &c {
+            if let Command::SendHdlc { frames } | Command::SendV34Control { frames } = &c {
                 for f in frames {
                     debug!("{} >> {}", self.tag(), frames::describe(f));
                 }
@@ -269,8 +305,16 @@ impl Session {
         }
     }
 
-    fn hdlc(frames: Vec<Vec<u8>>) -> Command {
-        Command::SendHdlc { frames }
+    fn ctrl_cmd(&self, frames: Vec<Vec<u8>>) -> Command {
+        if self.v34_mode {
+            Command::SendV34Control { frames }
+        } else {
+            Command::SendHdlc { frames }
+        }
+    }
+
+    fn ctrl_rx_mode(&self) -> RxMode {
+        if self.v34_mode { RxMode::V34Control } else { RxMode::Hdlc }
     }
 
     fn silence() -> Command {
@@ -312,15 +356,25 @@ impl Session {
     fn enter(&mut self, now: u64, st: St) {
         self.state = st;
         match st {
-            St::Init | St::Tx => {}
+            St::Init
+            | St::Tx
+            | St::SWaitV8Jm
+            | St::RWaitV8Cm
+            | St::RWaitV8Cj
+            | St::WaitV34Ready => {}
             St::Done => self.finish(),
-            St::WaitDis => self.deadline = Some(self.t1_deadline),
+            St::WaitDis => {
+                if self.v34_mode {
+                    self.listen(RxMode::V34Control);
+                }
+                self.deadline = Some(self.t1_deadline);
+            }
             St::WaitTrainResp | St::WaitPostResp | St::WaitEcmResp | St::WaitCtr => {
-                self.listen(RxMode::Hdlc);
+                self.listen(self.ctrl_rx_mode());
                 self.deadline = Some(now + T4_MS);
             }
             St::WaitDcs => {
-                self.listen(RxMode::Hdlc);
+                self.listen(self.ctrl_rx_mode());
                 self.deadline = Some((now + T4_MS).min(self.t1_deadline.max(now)));
             }
             St::WaitTcf => {
@@ -330,25 +384,36 @@ impl Session {
                 self.deadline = Some(now + T2_MS);
             }
             St::RxPage => {
-                let (m, ecm) = match &self.r.dcs {
-                    Some(d) => (d.modulation, d.ecm),
-                    None => (Modulation::V27ter2400, false),
-                };
-                let training = self.r.training;
-                self.listen(if ecm {
-                    RxMode::EcmImage { modulation: m, training }
+                if self.v34_mode {
+                    self.listen(RxMode::V34Primary);
                 } else {
-                    RxMode::Image { modulation: m, training }
-                });
+                    let (m, ecm) = match &self.r.dcs {
+                        Some(d) => (d.modulation, d.ecm),
+                        None => (Modulation::V27ter2400, false),
+                    };
+                    let training = self.r.training;
+                    self.listen(if ecm {
+                        RxMode::EcmImage { modulation: m, training }
+                    } else {
+                        RxMode::Image { modulation: m, training }
+                    });
+                }
                 self.deadline = Some(now + T2_MS);
             }
             St::WaitCmd | St::WaitDcn => {
-                self.listen(RxMode::Hdlc);
+                self.listen(self.ctrl_rx_mode());
                 self.deadline = Some(now + T2_MS);
             }
             St::PhaseB => {
                 self.t1_deadline = now + self.cfg.t1_ms;
                 self.r_send_dis(true);
+            }
+            St::V34ResendBlock => {
+                if let Some(dcs) = self.s.dcs.clone() {
+                    self.set_negotiated(&dcs);
+                }
+                let resend = std::mem::take(&mut self.s.ctc_resend);
+                self.s_send_block(Some(resend));
             }
         }
     }
@@ -416,7 +481,8 @@ impl Session {
                 self.error = Some(e);
             }
         let dcn = self.simple(Fcf::Dcn);
-        self.transmit(vec![Self::silence(), Self::hdlc(vec![dcn])], St::Done);
+        let cmd = self.ctrl_cmd(vec![dcn]);
+        self.transmit(vec![Self::silence(), cmd], St::Done);
         self.deadline = Some(now + DISCONNECT_WATCHDOG_MS);
     }
 
@@ -449,7 +515,7 @@ impl Session {
             self.fail_now(FaxError::Protocol("no pages to send".into()));
             return;
         }
-        self.listen(RxMode::Hdlc);
+        self.listen(if self.cfg.v34_allowed() { RxMode::V8 } else { RxMode::Hdlc });
         if self.cfg.send_cng {
             self.cmds.push_back(Command::SendTone(Tone::Cng));
         }
@@ -478,6 +544,54 @@ impl Session {
                     self.deadline = Some(self.deadline.unwrap_or(now).max(now + T4_MS));
                 }
             }
+            Event::ToneDetected(Tone::Ansam) => {
+                if self.state == St::WaitDis && self.cfg.v34_allowed() && !self.v34_mode {
+                    info!("{} << ANSam, starting V.8 CM", self.tag());
+                    self.tx_pending = 1;
+                    self.cmds.push_back(Command::SendV8Menu { is_jm: false, v34_hdx: true });
+                    self.state = St::SWaitV8Jm;
+                    self.deadline = Some(now + 5_000);
+                }
+            }
+            Event::V8MenuReceived { is_jm: true, v34_hdx } => {
+                if self.state == St::SWaitV8Jm {
+                    if v34_hdx {
+                        info!("{} << V.8 JM (V.34 HDX), sending CJ + StartV34", self.tag());
+                        self.tx_pending = 2;
+                        self.cmds.push_back(Command::SendV8Cj);
+                        self.cmds.push_back(Command::StartV34 {
+                            role: Role::Sender,
+                            max_bit_rate: self.cfg.max_speed.max_bit_rate(),
+                        });
+                        self.state = St::WaitV34Ready;
+                        self.deadline = Some(now + 10_000);
+                    } else {
+                        info!("{} << V.8 JM without V.34 HDX, falling back to V.21", self.tag());
+                        self.tx_pending = 0;
+                        self.listen(RxMode::Hdlc);
+                        self.enter(now, St::WaitDis);
+                    }
+                }
+            }
+            Event::V34Ready { modulation, control_rate } => {
+                if self.state == St::WaitV34Ready {
+                    info!(
+                        "{} V.34 ready: {} (control {} bps)",
+                        self.tag(),
+                        frames::modulation_name(modulation),
+                        control_rate
+                    );
+                    self.v34_mode = true;
+                    self.v34_mod = Some(modulation);
+                    self.tx_pending = 0;
+                    self.enter(now, St::WaitDis);
+                }
+            }
+            Event::V34Failed => {
+                if self.state == St::WaitV34Ready {
+                    self.fail_now(FaxError::TrainingFailed);
+                }
+            }
             Event::ToneDetected(t) => debug!("{} tone {:?} detected", self.tag(), t),
             _ => {}
         }
@@ -493,8 +607,9 @@ impl Session {
             return;
         }
         match self.state {
-            St::WaitDis => {
+            St::WaitDis | St::SWaitV8Jm => {
                 if f.fcf == Fcf::Dis {
+                    self.tx_pending = 0;
                     self.s_on_dis(now, &f);
                 }
             }
@@ -553,14 +668,17 @@ impl Session {
             self.disconnect(now, Some(FaxError::Incompatible));
             return;
         }
-        let max = max_speed_index(self.cfg.max_speed);
-        let mods: Vec<Modulation> =
-            dis.modulations().into_iter().filter(|&m| fallback_index(m) >= max).collect();
+        let mods: Vec<Modulation> = if self.v34_mode {
+            v34_fallback_from(self.v34_mod.unwrap_or(Modulation::V34_14400))
+        } else {
+            let max = max_speed_index(self.cfg.max_speed);
+            dis.modulations().into_iter().filter(|&m| fallback_index(m) >= max).collect()
+        };
         if mods.is_empty() {
             self.disconnect(now, Some(FaxError::Incompatible));
             return;
         }
-        let ecm = self.cfg.ecm && dis.ecm;
+        let ecm = if self.v34_mode { true } else { self.cfg.ecm && dis.ecm };
         let compression = self
             .cfg
             .compressions
@@ -624,15 +742,22 @@ impl Session {
         let tsi = self.frame(Fcf::Tsi, false, frames::encode_id(&self.cfg.local_id));
         let dcs_frame = self.frame(Fcf::Dcs, true, dcs.to_fif());
         info!("{} >> DCS {} (try {})", self.tag(), dcs, self.s.tries);
-        self.transmit(
-            vec![
-                Self::silence(),
-                Self::hdlc(vec![tsi, dcs_frame]),
-                Self::silence(),
-                Command::SendTcf { modulation: dcs.modulation, training: Training::Long },
-            ],
-            St::WaitTrainResp,
-        );
+        if self.v34_mode {
+            // ITU-T T.30 Annex F §F.3.2.1: no TCF in V.34; receiver responds directly with CFR.
+            let ctrl = self.ctrl_cmd(vec![tsi, dcs_frame]);
+            self.transmit(vec![Self::silence(), ctrl], St::WaitTrainResp);
+        } else {
+            let ctrl = self.ctrl_cmd(vec![tsi, dcs_frame]);
+            self.transmit(
+                vec![
+                    Self::silence(),
+                    ctrl,
+                    Self::silence(),
+                    Command::SendTcf { modulation: dcs.modulation, training: Training::Long },
+                ],
+                St::WaitTrainResp,
+            );
+        }
     }
 
     fn s_retry_training(&mut self, now: u64) {
@@ -677,7 +802,8 @@ impl Session {
         }
         self.s.tries += 1;
         let frames = self.s.last_hdlc.clone();
-        self.transmit(vec![Self::hdlc(frames)], then);
+        let ctrl = self.ctrl_cmd(frames);
+        self.transmit(vec![ctrl], then);
     }
 
     fn s_page_count(&self) -> u32 {
@@ -750,12 +876,13 @@ impl Session {
             data.len(),
             frames::modulation_name(dcs.modulation)
         );
+        let post_cmd = self.ctrl_cmd(vec![post_frame]);
         self.transmit(
             vec![
                 Self::silence(),
                 Command::SendImage { modulation: dcs.modulation, training: self.s.training, data },
                 Self::silence(),
-                Self::hdlc(vec![post_frame]),
+                post_cmd,
             ],
             St::WaitPostResp,
         );
@@ -830,13 +957,14 @@ impl Session {
             n,
             frames::modulation_name(dcs.modulation)
         );
+        let data_cmd = if self.v34_mode {
+            Command::SendV34Primary { frames: fr }
+        } else {
+            Command::SendEcmFrames { modulation: dcs.modulation, training: self.s.training, frames: fr }
+        };
+        let pps_cmd = self.ctrl_cmd(vec![pps_frame]);
         self.transmit(
-            vec![
-                Self::silence(),
-                Command::SendEcmFrames { modulation: dcs.modulation, training: self.s.training, frames: fr },
-                Self::silence(),
-                Self::hdlc(vec![pps_frame]),
-            ],
+            vec![Self::silence(), data_cmd, Self::silence(), pps_cmd],
             St::WaitEcmResp,
         );
     }
@@ -875,11 +1003,22 @@ impl Session {
         if self.s.ppr >= MAX_PPR {
             if self.s_fallback() {
                 let m = self.s.mods[self.s.mod_idx];
-                let ctc = self.frame(Fcf::Ctc, true, frames::ctc_fif(m));
                 self.s.ctc_resend = missing;
-                self.s.last_hdlc = vec![ctc.clone()];
                 self.s.tries = 1;
-                self.transmit(vec![Self::silence(), Self::hdlc(vec![ctc])], St::WaitCtr);
+                if self.v34_mode {
+                    // ITU-T T.30 Annex F §F.3.2.2: step down via V.34 control channel (no CTC/CTR).
+                    self.v34_mod = Some(m);
+                    self.s.ppr = 0;
+                    self.transmit(
+                        vec![Command::V34RateStepDown { max_bit_rate: m.bit_rate() }],
+                        St::V34ResendBlock,
+                    );
+                } else {
+                    let ctc = self.frame(Fcf::Ctc, true, frames::ctc_fif(m));
+                    self.s.last_hdlc = vec![ctc.clone()];
+                    let ctrl = self.ctrl_cmd(vec![ctc]);
+                    self.transmit(vec![Self::silence(), ctrl], St::WaitCtr);
+                }
             } else {
                 self.disconnect(now, Some(FaxError::EcmFailure));
             }
@@ -898,7 +1037,8 @@ impl Session {
         let rr = self.simple(Fcf::Rr);
         self.s.last_hdlc = vec![rr.clone()];
         self.s.tries = 1;
-        self.transmit(vec![Self::silence(), Self::hdlc(vec![rr])], St::WaitEcmResp);
+        let ctrl = self.ctrl_cmd(vec![rr]);
+        self.transmit(vec![Self::silence(), ctrl], St::WaitEcmResp);
     }
 
     // ------------------------------------------------------------------ receiver
@@ -908,6 +1048,7 @@ impl Session {
         let comp = &self.cfg.compressions;
         let res = &self.cfg.accept_resolutions;
         Dis {
+            v8: self.cfg.v34_allowed(),
             ready_to_receive: true,
             v17: max <= 3,
             v29: max <= 5,
@@ -935,11 +1076,27 @@ impl Session {
         if turnaround {
             cmds.push(Self::silence());
         }
-        cmds.push(Self::hdlc(vec![csi, dis]));
+        cmds.push(self.ctrl_cmd(vec![csi, dis]));
         self.transmit(cmds, St::WaitDcs);
     }
 
-    fn r_start(&mut self, _now: u64) {
+    fn r_start(&mut self, now: u64) {
+        if self.cfg.v34_allowed() && self.cfg.send_ced {
+            // ITU-T V.8: transmit ANSam while listening for caller's CM on V.21 Ch1.
+            // If ANSam finishes without CM arriving, we fall back to V.21 CSI+DIS.
+            self.listen(RxMode::V8);
+            let mut pending = 0u32;
+            if self.cfg.answer_silence_ms > 0 {
+                self.cmds.push_back(Command::Silence { ms: self.cfg.answer_silence_ms });
+                pending += 1;
+            }
+            self.cmds.push_back(Command::SendTone(Tone::Ansam));
+            pending += 1;
+            self.tx_pending = pending;
+            self.state = St::RWaitV8Cm;
+            self.deadline = Some(self.t1_deadline.max(now));
+            return;
+        }
         let csi = self.frame(Fcf::Csi, false, frames::encode_id(&self.cfg.local_id));
         let dis = self.frame(Fcf::Dis, true, self.local_dis().to_fif());
         self.r.last_resp = vec![csi.clone(), dis.clone()];
@@ -954,14 +1111,15 @@ impl Session {
             cmds.push(Command::SendTone(Tone::Ced));
         }
         cmds.push(Self::silence());
-        cmds.push(Self::hdlc(vec![csi, dis]));
+        cmds.push(self.ctrl_cmd(vec![csi, dis]));
         self.transmit(cmds, St::WaitDcs);
     }
 
     fn r_respond(&mut self, frames: Vec<Vec<u8>>, then: St) {
         self.r.last_resp = frames.clone();
         self.r.last_then = then;
-        self.transmit(vec![Self::silence(), Self::hdlc(frames)], then);
+        let ctrl = self.ctrl_cmd(frames);
+        self.transmit(vec![Self::silence(), ctrl], then);
     }
 
     fn r_respond_simple(&mut self, fcf: Fcf, then: St) {
@@ -977,7 +1135,8 @@ impl Session {
             return;
         }
         debug!("{} repeating last response", self.tag());
-        self.transmit(vec![Self::silence(), Self::hdlc(frames)], then);
+        let ctrl = self.ctrl_cmd(frames);
+        self.transmit(vec![Self::silence(), ctrl], then);
     }
 
     fn r_event(&mut self, now: u64, ev: Event) {
@@ -1048,7 +1207,54 @@ impl Session {
                     info!("{} >> CRP (corrupted command)", self.tag());
                     let crp = self.simple(Fcf::Crp);
                     let then = self.state;
-                    self.transmit(vec![Self::silence(), Self::hdlc(vec![crp])], then);
+                    let ctrl = self.ctrl_cmd(vec![crp]);
+                    self.transmit(vec![Self::silence(), ctrl], then);
+                }
+            }
+            Event::V8MenuReceived { is_jm: false, v34_hdx } => {
+                if self.state == St::RWaitV8Cm {
+                    self.tx_pending = 0;
+                    if v34_hdx {
+                        info!("{} << V.8 CM (V.34 HDX), sending JM", self.tag());
+                        self.tx_pending = 1;
+                        self.cmds.push_back(Command::SendV8Menu { is_jm: true, v34_hdx: true });
+                        self.state = St::RWaitV8Cj;
+                        self.deadline = Some(now + 5_000);
+                    } else {
+                        info!("{} << V.8 CM without V.34 HDX, falling back to V.21", self.tag());
+                        self.r_send_dis(true);
+                    }
+                }
+            }
+            Event::V8CjReceived => {
+                if self.state == St::RWaitV8Cj {
+                    info!("{} << V.8 CJ, starting V.34 Phase 2", self.tag());
+                    self.tx_pending = 1;
+                    self.cmds.push_back(Command::StartV34 {
+                        role: Role::Receiver,
+                        max_bit_rate: self.cfg.max_speed.max_bit_rate(),
+                    });
+                    self.state = St::WaitV34Ready;
+                    self.deadline = Some(now + 10_000);
+                }
+            }
+            Event::V34Ready { modulation, control_rate } => {
+                if self.state == St::WaitV34Ready {
+                    info!(
+                        "{} V.34 ready: {} (control {} bps)",
+                        self.tag(),
+                        frames::modulation_name(modulation),
+                        control_rate
+                    );
+                    self.v34_mode = true;
+                    self.v34_mod = Some(modulation);
+                    self.tx_pending = 0;
+                    self.r_send_dis(false);
+                }
+            }
+            Event::V34Failed => {
+                if self.state == St::WaitV34Ready {
+                    self.fail_now(FaxError::TrainingFailed);
                 }
             }
             Event::TcfResult { total_bytes, longest_zero_run_bytes } => {
@@ -1067,7 +1273,10 @@ impl Session {
                 }
             }
             Event::ToneDetected(t) => debug!("{} tone {:?} detected", self.tag(), t),
-            Event::TxDone | Event::CarrierUp { fast: false } => {}
+            Event::TxDone
+            | Event::CarrierUp { fast: false }
+            | Event::V8MenuReceived { is_jm: true, .. }
+            | Event::V34RateChanged { .. } => {}
         }
     }
 
@@ -1120,7 +1329,7 @@ impl Session {
     }
 
     fn r_on_dcs(&mut self, now: u64, f: &Frame) {
-        let dcs = match Dcs::from_fif(&f.fif) {
+        let mut dcs = match Dcs::from_fif(&f.fif) {
             Ok(d) => d,
             Err(e) => {
                 warn!("{} invalid DCS: {}", self.tag(), e);
@@ -1130,6 +1339,10 @@ impl Session {
         if self.state == St::WaitDcn {
             return;
         }
+        if self.v34_mode {
+            dcs.modulation = self.v34_mod.unwrap_or(Modulation::V34_14400);
+            dcs.ecm = true;
+        }
         info!("{} << DCS {}", self.tag(), dcs);
         if dcs.compression == Compression::MMR && !dcs.ecm {
             warn!("{} DCS requests MMR without ECM", self.tag());
@@ -1137,11 +1350,19 @@ impl Session {
             return;
         }
         if let Some(old) = &self.r.dcs
-            && (old.ecm != dcs.ecm || old.compression != dcs.compression) {
-                self.r.image.clear();
-                self.r.ecm_page.clear();
-                self.r.slots.iter_mut().for_each(|s| *s = None);
-            }
+            && (old.ecm != dcs.ecm || old.compression != dcs.compression)
+        {
+            self.r.image.clear();
+            self.r.ecm_page.clear();
+            self.r.slots.iter_mut().for_each(|s| *s = None);
+        }
+        if self.v34_mode {
+            // ITU-T T.30 Annex F §F.3.2.1: no TCF in V.34; confirm immediately with CFR.
+            self.set_negotiated(&dcs);
+            self.r.dcs = Some(dcs);
+            self.r_respond_simple(Fcf::Cfr, St::RxPage);
+            return;
+        }
         self.r.dcs = Some(dcs);
         self.enter(now, St::WaitTcf);
     }
@@ -1335,6 +1556,13 @@ impl Session {
 
     fn r_timeout(&mut self, now: u64) {
         match self.state {
+            St::RWaitV8Cm => self.fail_now(FaxError::NoRemoteFax),
+            St::RWaitV8Cj => {
+                info!("{} no V.8 CJ received, falling back to V.21 DIS", self.tag());
+                self.tx_pending = 0;
+                self.r_send_dis(true);
+            }
+            St::WaitV34Ready => self.fail_now(FaxError::TrainingFailed),
             St::WaitDcs => {
                 if now >= self.t1_deadline {
                     if self.r.dcs.is_some() {
@@ -1367,6 +1595,13 @@ impl Session {
 
     fn s_timeout(&mut self, now: u64) {
         match self.state {
+            St::SWaitV8Jm => {
+                info!("{} no V.8 JM received, falling back to V.21", self.tag());
+                self.tx_pending = 0;
+                self.listen(RxMode::Hdlc);
+                self.enter(now, St::WaitDis);
+            }
+            St::WaitV34Ready => self.fail_now(FaxError::TrainingFailed),
             St::WaitDis => self.fail_now(FaxError::NoRemoteFax),
             St::WaitTrainResp => {
                 debug!("{} no response to DCS/TCF", self.tag());
@@ -1482,9 +1717,30 @@ impl SessionApi for Session {
                 return;
             }
             self.tx_pending -= 1;
-            if self.tx_pending == 0 && self.state == St::Tx {
-                let next = self.after_tx;
-                self.enter(now_ms, next);
+            if self.tx_pending == 0 {
+                if self.state == St::Tx {
+                    let next = self.after_tx;
+                    self.enter(now_ms, next);
+                } else if self.state == St::RWaitV8Cm {
+                    // ANSam finished with no V.8 CM from caller: fall back to V.21 CSI+DIS.
+                    debug!("{} ANSam completed without CM, falling back to V.21 DIS", self.tag());
+                    self.r_send_dis(true);
+                }
+            }
+            return;
+        }
+        if let Event::V34RateChanged { modulation } = ev {
+            info!("{} V.34 rate changed to {}", self.tag(), frames::modulation_name(modulation));
+            self.v34_mod = Some(modulation);
+            if let Some(d) = self.s.dcs.as_mut() {
+                d.modulation = modulation;
+                let d_clone = d.clone();
+                self.set_negotiated(&d_clone);
+            }
+            if let Some(d) = self.r.dcs.as_mut() {
+                d.modulation = modulation;
+                let d_clone = d.clone();
+                self.set_negotiated(&d_clone);
             }
             return;
         }

@@ -18,7 +18,7 @@
   const d = $derived(sd.draft!);
   const DEFAULT_TEMPLATE = '{date}  {station_name}  {station_id}|{subject}|{page_label} {page}/{pages}';
 
-  const bps = $derived(SPEEDS.find((s) => s.value === d.fax.max_speed)?.bps ?? 14400);
+  const bps = $derived(SPEEDS.find((s) => s.value === d.fax.max_speed)?.bps ?? 33600);
   const resText = $derived(
     d.fax.default_resolution === 'standard'
       ? t('set.send.resStandardDesc')

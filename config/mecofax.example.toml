@@ -72,7 +72,7 @@
 
 [fax]
 #ecm = true
-#max_speed = "v17_14400"               # v17_14400 v17_12000 v29_9600 v29_7200 v27ter4800 v27ter2400
+#max_speed = "v34_33600"               # v34_33600..v34_14400 (Super G3, 2400 steps), v17_14400, v17_12000, v29_9600, v29_7200, v27ter4800, v27ter2400
 #allow_2d_compression = true           # false = MH only (troubleshooting)
 #default_resolution = "fine"           # standard | fine | super_fine
 #header_enabled = true

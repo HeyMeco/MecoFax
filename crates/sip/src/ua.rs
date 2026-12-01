@@ -1498,7 +1498,7 @@ impl CallCore {
         Ok(())
     }
 
-    async fn request_t38(&mut self) -> Result<(), CallError> {
+    async fn request_t38_with_rate(&mut self, max_bit_rate: u32) -> Result<(), CallError> {
         self.sync();
         if self.ended {
             return Err(CallError::Ended);
@@ -1510,7 +1510,7 @@ impl CallCore {
             return Err(CallError::NoMedia);
         }
         let (sock, ip, port) = self.inner.alloc_media(&self.rt, self.peer).await?;
-        let ours = sdp::t38_offer_params();
+        let ours = sdp::t38_offer_params_for(max_bit_rate);
         let offer = {
             let mut ms = self.shared.lock().expect("media");
             ms.origin.bump();
@@ -1702,10 +1702,15 @@ impl Call {
     pub fn t38(&self) -> Option<&T38Channel> {
         self.c.t38.as_ref()
     }
-    /// Send a T.38 re-INVITE. Ok(()) when accepted (then `t38()` is Some); an Err (e.g.
-    /// 488) leaves the call in audio mode.
+    /// Send a T.38 re-INVITE (up to 33,600 bit/s, T.38 v3). Ok(()) when accepted (then
+    /// `t38()` is Some); an Err (e.g. 488) leaves the call in audio mode.
     pub async fn request_t38(&mut self) -> Result<(), CallError> {
-        self.c.request_t38().await
+        self.c.request_t38_with_rate(33600).await
+    }
+    /// Send a T.38 re-INVITE with an explicit maximum bit-rate cap (`<= 14400` offers v0,
+    /// `> 14400` offers v3 for V.34 Super G3).
+    pub async fn request_t38_with_rate(&mut self, max_bit_rate: u32) -> Result<(), CallError> {
+        self.c.request_t38_with_rate(max_bit_rate).await
     }
     /// Wait for the next call event. Cancel-safe.
     pub async fn next_event(&mut self) -> CallEvent {

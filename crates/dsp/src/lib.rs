@@ -14,6 +14,8 @@ pub mod v21;
 pub mod v27ter;
 pub mod v29;
 pub mod v17;
+pub mod v8;
+pub mod v34;
 pub mod common;
 pub mod qam;
 
@@ -21,7 +23,7 @@ pub const SAMPLE_RATE: u32 = 8000;
 /// Samples in one 20 ms RTP packet.
 pub const FRAME_SAMPLES: usize = 160;
 
-/// The modulations used by T.30.
+/// The modulations used by T.30 (including V.34 half-duplex Super G3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Modulation {
     /// V.21 channel 2, 300 bit/s FSK (T.30 control/HDLC).
@@ -34,19 +36,107 @@ pub enum Modulation {
     V17_9600,
     V17_12000,
     V17_14400,
+    V34_2400,
+    V34_4800,
+    V34_7200,
+    V34_9600,
+    V34_12000,
+    V34_14400,
+    V34_16800,
+    V34_19200,
+    V34_21600,
+    V34_24000,
+    V34_26400,
+    V34_28800,
+    V34_31200,
+    V34_33600,
 }
 
 impl Modulation {
+    /// All 14 ITU-T V.34 primary channel rates in ascending order.
+    pub const V34_RATES: &'static [Modulation] = &[
+        Modulation::V34_2400,
+        Modulation::V34_4800,
+        Modulation::V34_7200,
+        Modulation::V34_9600,
+        Modulation::V34_12000,
+        Modulation::V34_14400,
+        Modulation::V34_16800,
+        Modulation::V34_19200,
+        Modulation::V34_21600,
+        Modulation::V34_24000,
+        Modulation::V34_26400,
+        Modulation::V34_28800,
+        Modulation::V34_31200,
+        Modulation::V34_33600,
+    ];
+
     pub fn bit_rate(self) -> u32 {
         match self {
             Modulation::V21 => 300,
-            Modulation::V27ter2400 => 2400,
-            Modulation::V27ter4800 => 4800,
-            Modulation::V29_7200 | Modulation::V17_7200 => 7200,
-            Modulation::V29_9600 | Modulation::V17_9600 => 9600,
-            Modulation::V17_12000 => 12000,
-            Modulation::V17_14400 => 14400,
+            Modulation::V27ter2400 | Modulation::V34_2400 => 2400,
+            Modulation::V27ter4800 | Modulation::V34_4800 => 4800,
+            Modulation::V29_7200 | Modulation::V17_7200 | Modulation::V34_7200 => 7200,
+            Modulation::V29_9600 | Modulation::V17_9600 | Modulation::V34_9600 => 9600,
+            Modulation::V17_12000 | Modulation::V34_12000 => 12000,
+            Modulation::V17_14400 | Modulation::V34_14400 => 14400,
+            Modulation::V34_16800 => 16800,
+            Modulation::V34_19200 => 19200,
+            Modulation::V34_21600 => 21600,
+            Modulation::V34_24000 => 24000,
+            Modulation::V34_26400 => 26400,
+            Modulation::V34_28800 => 28800,
+            Modulation::V34_31200 => 31200,
+            Modulation::V34_33600 => 33600,
         }
+    }
+
+    pub fn is_v34(self) -> bool {
+        matches!(
+            self,
+            Modulation::V34_2400
+                | Modulation::V34_4800
+                | Modulation::V34_7200
+                | Modulation::V34_9600
+                | Modulation::V34_12000
+                | Modulation::V34_14400
+                | Modulation::V34_16800
+                | Modulation::V34_19200
+                | Modulation::V34_21600
+                | Modulation::V34_24000
+                | Modulation::V34_26400
+                | Modulation::V34_28800
+                | Modulation::V34_31200
+                | Modulation::V34_33600
+        )
+    }
+
+    pub fn v34_from_rate(bps: u32) -> Option<Modulation> {
+        Some(match bps {
+            2400 => Modulation::V34_2400,
+            4800 => Modulation::V34_4800,
+            7200 => Modulation::V34_7200,
+            9600 => Modulation::V34_9600,
+            12000 => Modulation::V34_12000,
+            14400 => Modulation::V34_14400,
+            16800 => Modulation::V34_16800,
+            19200 => Modulation::V34_19200,
+            21600 => Modulation::V34_21600,
+            24000 => Modulation::V34_24000,
+            26400 => Modulation::V34_26400,
+            28800 => Modulation::V34_28800,
+            31200 => Modulation::V34_31200,
+            33600 => Modulation::V34_33600,
+            _ => return None,
+        })
+    }
+
+    /// Next lower V.34 primary rate (2400 bps step), or `None` if at 2400 or not V.34.
+    pub fn v34_step_down(self) -> Option<Modulation> {
+        if !self.is_v34() || self == Modulation::V34_2400 {
+            return None;
+        }
+        Modulation::v34_from_rate(self.bit_rate() - 2400)
     }
 }
 
@@ -118,7 +208,10 @@ pub fn new_tx(m: Modulation, training: Training) -> Box<dyn TxModem> {
         Modulation::V21 => Box::new(v21::V21Tx::new()),
         Modulation::V27ter2400 | Modulation::V27ter4800 => Box::new(v27ter::V27terTx::new(m)),
         Modulation::V29_7200 | Modulation::V29_9600 => Box::new(v29::V29Tx::new(m)),
-        _ => Box::new(v17::V17Tx::new(m, training)),
+        Modulation::V17_7200 | Modulation::V17_9600 | Modulation::V17_12000 | Modulation::V17_14400 => {
+            Box::new(v17::V17Tx::new(m, training))
+        }
+        _ => Box::new(v34::V34Tx::new(m)),
     }
 }
 
@@ -128,6 +221,9 @@ pub fn new_rx(m: Modulation, training: Training) -> Box<dyn RxModem> {
         Modulation::V21 => Box::new(v21::V21Rx::new()),
         Modulation::V27ter2400 | Modulation::V27ter4800 => Box::new(v27ter::V27terRx::new(m)),
         Modulation::V29_7200 | Modulation::V29_9600 => Box::new(v29::V29Rx::new(m)),
-        _ => Box::new(v17::V17Rx::new(m, training)),
+        Modulation::V17_7200 | Modulation::V17_9600 | Modulation::V17_12000 | Modulation::V17_14400 => {
+            Box::new(v17::V17Rx::new(m, training))
+        }
+        _ => Box::new(v34::V34Rx::new(m)),
     }
 }

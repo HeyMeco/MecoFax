@@ -487,7 +487,7 @@
   }
 
   const pageCount = $derived(items.length + (coverOn ? 1 : 0));
-  const bps = $derived(SPEEDS.find((x) => x.value === (options.max_speed ?? s?.fax.max_speed))?.bps ?? 14400);
+  const bps = $derived(SPEEDS.find((x) => x.value === (options.max_speed ?? s?.fax.max_speed))?.bps ?? 33600);
   const estSecs = $derived(pageCount ? estimateSeconds(pageCount, options.resolution, bps) : 0);
   const validRecipients = $derived(recipients.filter((r) => !numberProblem(r.number)));
   const uploading = $derived(tasks.some((x) => x.status === 'uploading' || x.status === 'queued'));

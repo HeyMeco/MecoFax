@@ -78,7 +78,7 @@ export function defaultSettings(): Settings {
     },
     fax: {
       ecm: true,
-      max_speed: 'v17_14400',
+      max_speed: 'v34_33600',
       allow_2d_compression: true,
       default_resolution: 'fine',
       header_enabled: true,

@@ -188,7 +188,8 @@ async fn call_audio_t38_and_bye() {
     let tb = b_call.t38().unwrap();
     assert_eq!(ta.remote.port(), tb.socket.local_addr().unwrap().port());
     assert_eq!(tb.remote.port(), ta.socket.local_addr().unwrap().port());
-    assert_eq!(ta.params.version, 0);
+    assert_eq!(ta.params.version, 3);
+    assert_eq!(ta.params.max_bit_rate, 33600);
     assert_eq!(tb.params.max_datagram, 400);
     ta.socket.send_to(b"udptl-from-a", ta.remote).await.unwrap();
     tb.socket.send_to(b"udptl-from-b", tb.remote).await.unwrap();

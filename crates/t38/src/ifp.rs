@@ -150,6 +150,8 @@ impl Indicator {
             (M::V17_12000, T::Long) => Indicator::V17_12000LongTraining,
             (M::V17_14400, T::Short) => Indicator::V17_14400ShortTraining,
             (M::V17_14400, T::Long) => Indicator::V17_14400LongTraining,
+            (m, _) if m.is_v34() => Indicator::V34PriChannel,
+            _ => return None,
         })
     }
 
@@ -171,12 +173,19 @@ impl Indicator {
         })
     }
 
-    /// True for the training indicators of the high-speed modems (incl. V.33/V.34).
+    /// True for the training indicators of the high-speed modems (incl. V.33/V.34 primary).
     pub fn is_fast_training(self) -> bool {
         use Indicator as I;
         !matches!(
             self,
-            I::NoSignal | I::Cng | I::Ced | I::V21Preamble | I::V8Ansam | I::V8Signal
+            I::NoSignal
+                | I::Cng
+                | I::Ced
+                | I::V21Preamble
+                | I::V8Ansam
+                | I::V8Signal
+                | I::V34CntlChannel1200
+                | I::V34CcRetrain
         )
     }
 }
@@ -194,8 +203,39 @@ impl DataType {
             M::V17_9600 => DataType::V17_9600,
             M::V17_12000 => DataType::V17_12000,
             M::V17_14400 => DataType::V17_14400,
+            m if m.is_v34() => DataType::V34PriCh,
+            _ => DataType::V21,
         }
     }
+}
+
+/// Encode a V.34 primary channel bit rate (2400..=33600) into the ITU-T T.38 v3 `v34rate`
+/// field (3 ASCII digits representing `bit_rate / 100`, e.g. `b"336"` for 33600 bit/s).
+pub fn encode_v34_rate(bps: u32) -> Vec<u8> {
+    let rate = ((bps / 2400).clamp(1, 14) * 2400) / 100;
+    format!("{rate:03}").into_bytes()
+}
+
+/// Decode an ITU-T T.38 v3 `v34rate` field into a V.34 bit rate (2400..=33600).
+/// Accepts the standard 3 ASCII digits (`b"336"` → 33600) as well as 2-byte big-endian
+/// integer encodings used by some gateways.
+pub fn decode_v34_rate(data: &[u8]) -> Option<u32> {
+    if data.len() == 3 && data.iter().all(|b| b.is_ascii_digit()) {
+        let s = std::str::from_utf8(data).ok()?;
+        let val: u32 = s.parse().ok()?;
+        let bps = val * 100;
+        if (2400..=33600).contains(&bps) && bps.is_multiple_of(2400) {
+            return Some(bps);
+        }
+    }
+    if data.len() == 2 {
+        let raw = u16::from_be_bytes([data[0], data[1]]) as u32;
+        let bps = if raw <= 336 { raw * 100 } else { raw };
+        if (2400..=33600).contains(&bps) && bps.is_multiple_of(2400) {
+            return Some(bps);
+        }
+    }
+    None
 }
 
 /// One element of the `data-field`. An empty `data` means `field-data` is absent.

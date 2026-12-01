@@ -1,11 +1,13 @@
-//! CNG/CED tone generation and detection (Goertzel) for the audio front-end.
+//! CNG/CED/ANSam tone generation and detection (Goertzel) for the audio front-end.
+use mecofax_dsp::v8::AnsamGenerator;
+
 use crate::Tone;
 
 const SR: f32 = 8000.0;
 /// Tone amplitude: about -10 dBm0 for G.711 (0 dBm0 sine peak ≈ 22780).
 pub const TONE_AMPLITUDE: f32 = 7200.0;
 
-/// Sine tone generator with an optional on/off cadence.
+/// Sine or V.8 ANSam tone generator with an optional on/off cadence.
 #[derive(Debug, Clone)]
 pub struct ToneGenerator {
     phase: f32,
@@ -17,6 +19,7 @@ pub struct ToneGenerator {
     /// Total samples to generate (`None` = forever).
     total: Option<usize>,
     emitted: usize,
+    ansam: Option<AnsamGenerator>,
 }
 
 impl ToneGenerator {
@@ -28,10 +31,25 @@ impl ToneGenerator {
     pub fn ced() -> Self {
         Self::new(2100.0, 24000, 24000, Some(24000))
     }
+    /// V.8 ANSam: 2100 Hz with 15 Hz AM and 450 ms phase reversals for 3 s.
+    pub fn ansam() -> Self {
+        Self {
+            phase: 0.0,
+            step: 0.0,
+            amp: 0.0,
+            on: 24000,
+            period: 24000,
+            pos: 0,
+            total: Some(24000),
+            emitted: 0,
+            ansam: Some(AnsamGenerator::new(3000)),
+        }
+    }
     pub fn for_tone(t: Tone) -> Self {
         match t {
             Tone::Cng => Self::cng(),
             Tone::Ced => Self::ced(),
+            Tone::Ansam => Self::ansam(),
         }
     }
     pub fn new(freq: f32, on: usize, period: usize, total: Option<usize>) -> Self {
@@ -44,16 +62,23 @@ impl ToneGenerator {
             pos: 0,
             total,
             emitted: 0,
+            ansam: None,
         }
     }
 
     pub fn is_done(&self) -> bool {
+        if let Some(a) = &self.ansam {
+            return a.is_done();
+        }
         self.total.is_some_and(|t| self.emitted >= t)
     }
 
     /// Fill `out`; returns the number of samples written (less than `out.len()` when the
     /// tone ends).
     pub fn fill(&mut self, out: &mut [i16]) -> usize {
+        if let Some(a) = &mut self.ansam {
+            return a.generate(out);
+        }
         let mut n = 0;
         for s in out.iter_mut() {
             if self.is_done() {

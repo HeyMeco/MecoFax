@@ -1106,3 +1106,105 @@ fn hdlc_end_markers_in_own_packets() {
 fn wire(b: &[u8]) -> Vec<u8> {
     b.iter().map(|x| x.reverse_bits()).collect()
 }
+
+#[test]
+fn t38_v3_v8_and_v34_full_sequence_over_lossy_link() {
+    let p_a = T38Params {
+        version: 3,
+        max_bit_rate: 33600,
+        error_correction: ErrorCorrection::Redundancy(3),
+        ..T38Params::default()
+    };
+    let p_b = T38Params {
+        version: 3,
+        max_bit_rate: 28800,
+        error_correction: ErrorCorrection::Redundancy(3),
+        ..T38Params::default()
+    };
+    let mut sim = Sim::new(p_a, p_b, Link::lossy(), 3401);
+
+    // 1. V.8: B sends ANSam, A detects Tone::Ansam and sends CM, B detects CM and sends JM.
+    sim.a.fe.execute(0, Command::Receive(RxMode::V8));
+    sim.b.fe.execute(0, Command::Receive(RxMode::V8));
+    sim.b.fe.execute(0, Command::SendTone(Tone::Ansam));
+
+    let mut a_sent_cm = false;
+    let mut b_sent_jm = false;
+    let mut a_started_v34 = false;
+    let mut b_started_v34 = false;
+    let mut a_ready = None;
+    let mut b_ready = None;
+
+    sim.run(4000, |now, is_a, ev, fe| {
+        if is_a && *ev == Event::ToneDetected(Tone::Ansam) && !a_sent_cm {
+            a_sent_cm = true;
+            fe.execute(now, Command::SendV8Menu { is_jm: false, v34_hdx: true });
+        }
+        if !is_a && matches!(ev, Event::V8MenuReceived { is_jm: false, v34_hdx: true }) && !b_sent_jm
+        {
+            b_sent_jm = true;
+            fe.execute(now, Command::SendV8Menu { is_jm: true, v34_hdx: true });
+        }
+        if is_a && matches!(ev, Event::V8MenuReceived { is_jm: true, v34_hdx: true }) && !a_started_v34
+        {
+            a_started_v34 = true;
+            fe.execute(now, Command::SendV8Cj);
+            fe.execute(now, Command::StartV34 { role: mecofax_t30::Role::Sender, max_bit_rate: 33600 });
+        }
+        if !is_a && *ev == Event::V8CjReceived && !b_started_v34 {
+            b_started_v34 = true;
+            fe.execute(now, Command::StartV34 { role: mecofax_t30::Role::Receiver, max_bit_rate: 28800 });
+        }
+        if let Event::V34Ready { modulation, control_rate } = *ev {
+            assert_eq!(control_rate, 1200);
+            if is_a {
+                a_ready = Some(modulation);
+            } else {
+                b_ready = Some(modulation);
+            }
+        }
+    });
+
+    // Both sides should have negotiated the common minimum rate (28,800 bit/s).
+    assert_eq!(a_ready, Some(Modulation::V34_28800));
+    assert_eq!(b_ready, Some(Modulation::V34_28800));
+
+    // 2. Control Channel (1200 bps): B sends CSI+DIS, A receives on RxMode::V34Control.
+    let t_ctrl = sim.now;
+    sim.a.fe.execute(t_ctrl, Command::Receive(RxMode::V34Control));
+    let dis = vec![0xFF, 0x13, 0x80, 0x00, 0xEE, 0xF8, 0x80];
+    sim.b.fe.execute(t_ctrl, Command::SendV34Control { frames: vec![dis.clone()] });
+    sim.run(2000, |_, _, _, _| {});
+    assert!(sim.a.events.iter().any(|(_, e)| {
+        matches!(e, Event::HdlcFrame { data, crc_ok: true, fast: false } if *data == dis)
+    }));
+
+    // 3. Primary Channel: A sends ECM FCD frames + RCP, B receives on RxMode::V34Primary.
+    let t_pri = sim.now;
+    sim.b.fe.execute(t_pri, Command::Receive(RxMode::V34Primary));
+    let fcd: Vec<Vec<u8>> = (0..6u8)
+        .map(|i| {
+            let mut f = vec![0xFF, 0x03, 0x06, i];
+            f.extend(pseudo_image(256, i as u64 + 42));
+            f
+        })
+        .collect();
+    sim.a.fe.execute(t_pri, Command::SendV34Primary { frames: fcd.clone() });
+    sim.run(2500, |_, _, _, _| {});
+    let got_fast: Vec<Vec<u8>> = sim
+        .b
+        .events
+        .iter()
+        .filter_map(|(_, e)| match e {
+            Event::HdlcFrame { data, crc_ok: true, fast: true } => Some(data.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(got_fast, fcd);
+
+    // 4. Rate step-down: A sends V34RateStepDown(24000), B receives Event::V34RateChanged.
+    let t_sd = sim.now;
+    sim.a.fe.execute(t_sd, Command::V34RateStepDown { max_bit_rate: 24000 });
+    sim.run(1000, |_, _, _, _| {});
+    assert!(sim.b.events.iter().any(|(_, e)| *e == Event::V34RateChanged { modulation: Modulation::V34_24000 }));
+}

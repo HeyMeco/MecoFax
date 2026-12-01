@@ -313,6 +313,7 @@ fn run_audio(
 
 fn cfg(role: Role, ecm: bool) -> Config {
     let mut c = Config::new(role, if role == Role::Sender { "+1 111" } else { "+2 222" });
+    c.max_speed = mecofax_t30::MaxSpeed::V17_14400;
     c.codec = Arc::new(RawCodec);
     c.ecm = ecm;
     c

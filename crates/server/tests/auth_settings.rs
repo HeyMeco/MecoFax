@@ -390,7 +390,7 @@ number = "4930999"
     let s = t.patch("/settings", json!({"general": {"station_name": "Managed GmbH", "company": "ACME"}, "fax": {"ecm": false}})).await;
     assert_eq!(s["general"]["company"], "ACME");
     assert_eq!(s["fax"]["ecm"], false);
-    assert_eq!(s["fax"]["max_speed"], "v17_14400");
+    assert_eq!(s["fax"]["max_speed"], "v34_33600");
     // validation
     let (st, v) = t
         .call(

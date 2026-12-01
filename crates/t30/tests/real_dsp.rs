@@ -139,3 +139,54 @@ fn v29_9600_ecm() {
     assert_eq!(a.negotiated.as_ref().unwrap().modulation, mecofax_dsp::Modulation::V29_9600);
     assert_eq!(rx.len(), 2);
 }
+
+#[test]
+fn v34_33600_ecm_two_pages_real_audio() {
+    let (a, b, rx) = run_c(MaxSpeed::V34_33600, true, 2, 0, true);
+    assert!(a.success && b.success, "sender={a:?} receiver={b:?}");
+    assert_eq!(a.negotiated.as_ref().unwrap().modulation, mecofax_dsp::Modulation::V34_33600);
+    assert_eq!(b.negotiated.as_ref().unwrap().modulation, mecofax_dsp::Modulation::V34_33600);
+    assert_eq!(rx.len(), 2);
+    assert_eq!(rx[0], test_page(0, 1728, 120, Resolution::Fine));
+    assert_eq!(rx[1], test_page(1, 1728, 120, Resolution::Fine));
+}
+
+#[test]
+fn v34_sender_falls_back_to_v17_receiver_real_audio() {
+    init();
+    let mut cs = Config::new(Role::Sender, "+49 30 111");
+    cs.max_speed = MaxSpeed::V34_33600;
+    let mut cr = Config::new(Role::Receiver, "+49 30 222");
+    cr.max_speed = MaxSpeed::V17_14400;
+    let doc = vec![test_page(0, 1728, 120, Resolution::Fine)];
+    let mut a = Side { s: Session::new(cs, Some(Box::new(PageList(doc.clone())))), fe: AudioFrontEnd::new(), received: vec![] };
+    let mut b = Side { s: Session::new(cr, None), fe: AudioFrontEnd::new(), received: vec![] };
+    a.s.start(0);
+    b.s.start(0);
+    let mut a_to_b = vec![0i16; 160];
+    let mut b_to_a = vec![0i16; 160];
+    let mut noise = 0x55aa_1234_5678_9abcu64;
+    let mut now = 0u64;
+    while now < 180_000 && (a.s.outcome().is_none() || b.s.outcome().is_none()) {
+        a.pump(now);
+        b.pump(now);
+        let rx_a = line(&b_to_a, &mut noise, 40);
+        let rx_b = line(&a_to_b, &mut noise, 40);
+        let mut tx_a = vec![0i16; 160];
+        let mut tx_b = vec![0i16; 160];
+        for e in a.fe.process(&rx_a, &mut tx_a) {
+            a.s.handle_event(now, e);
+        }
+        for e in b.fe.process(&rx_b, &mut tx_b) {
+            b.s.handle_event(now, e);
+        }
+        a_to_b = tx_a;
+        b_to_a = tx_b;
+        now += 20;
+    }
+    let oa = a.s.outcome().cloned().expect("sender finished");
+    let ob = b.s.outcome().cloned().expect("receiver finished");
+    assert!(oa.success && ob.success, "{oa:?} {ob:?}");
+    assert_eq!(oa.negotiated.as_ref().unwrap().modulation, mecofax_dsp::Modulation::V17_14400);
+    assert_eq!(b.received, doc);
+}

@@ -16,13 +16,44 @@ use crate::*;
 
 /// V.21 bit rate.
 pub const V21_BIT_RATE: u32 = 300;
-/// Channel 2 mark frequency (binary 1, F_Z).
+/// Channel 1 mark frequency (binary 1, F_Z — V.8 calling station).
+pub const CH1_MARK_HZ: f32 = 980.0;
+/// Channel 1 space frequency (binary 0, F_A — V.8 calling station).
+pub const CH1_SPACE_HZ: f32 = 1180.0;
+/// Channel 2 mark frequency (binary 1, F_Z — T.30 control / V.8 answering station).
 pub const CH2_MARK_HZ: f32 = 1650.0;
-/// Channel 2 space frequency (binary 0, F_A).
+/// Channel 2 space frequency (binary 0, F_A — T.30 control / V.8 answering station).
 pub const CH2_SPACE_HZ: f32 = 1850.0;
-const CENTER_HZ: f32 = 1750.0;
 /// Ramp-down at the end of a transmission (3 ms).
 const TAIL_SAMPLES: usize = 24;
+
+/// V.21 FSK channel selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum V21Channel {
+    /// Channel 1 (low band: 980 Hz mark / 1180 Hz space), used by V.8 calling station.
+    Ch1,
+    /// Channel 2 (high band: 1650 Hz mark / 1850 Hz space), used by T.30 and V.8 answerer.
+    #[default]
+    Ch2,
+}
+
+impl V21Channel {
+    pub const fn mark_hz(self) -> f32 {
+        match self {
+            V21Channel::Ch1 => CH1_MARK_HZ,
+            V21Channel::Ch2 => CH2_MARK_HZ,
+        }
+    }
+    pub const fn space_hz(self) -> f32 {
+        match self {
+            V21Channel::Ch1 => CH1_SPACE_HZ,
+            V21Channel::Ch2 => CH2_SPACE_HZ,
+        }
+    }
+    pub const fn center_hz(self) -> f32 {
+        0.5 * (self.mark_hz() + self.space_hz())
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TxState {
@@ -32,10 +63,11 @@ enum TxState {
     Done,
 }
 
-/// V.21 channel 2 modulator.
+/// V.21 FSK modulator (channel 2 by default; channel 1 for V.8 calling station).
 #[derive(Debug, Clone)]
 pub struct V21Tx {
     m: Modulation,
+    ch: V21Channel,
     amp: f32,
     phase: f64,
     clock: u32,
@@ -50,18 +82,36 @@ impl Default for V21Tx {
 }
 
 impl V21Tx {
-    /// Modulator at [`DEFAULT_TX_LEVEL_DBM0`].
+    /// Channel 2 modulator at [`DEFAULT_TX_LEVEL_DBM0`].
     pub fn new() -> Self {
         Self::with_level(DEFAULT_TX_LEVEL_DBM0)
     }
 
-    /// Modulator at the given level.
-    pub fn with_level(dbm0: f32) -> Self {
-        Self { m: Modulation::V21, amp: dbm0_to_amplitude(dbm0), phase: 0.0, clock: 0, freq: CH2_MARK_HZ, state: TxState::Idle }
+    /// Modulator for a specific V.21 channel at [`DEFAULT_TX_LEVEL_DBM0`].
+    pub fn new_channel(ch: V21Channel) -> Self {
+        Self::with_channel_and_level(ch, DEFAULT_TX_LEVEL_DBM0)
     }
 
-    fn freq_of(bit: bool) -> f32 {
-        if bit { CH2_MARK_HZ } else { CH2_SPACE_HZ }
+    /// Channel 2 modulator at the given level.
+    pub fn with_level(dbm0: f32) -> Self {
+        Self::with_channel_and_level(V21Channel::Ch2, dbm0)
+    }
+
+    /// Modulator for a specific V.21 channel and level.
+    pub fn with_channel_and_level(ch: V21Channel, dbm0: f32) -> Self {
+        Self {
+            m: Modulation::V21,
+            ch,
+            amp: dbm0_to_amplitude(dbm0),
+            phase: 0.0,
+            clock: 0,
+            freq: ch.mark_hz(),
+            state: TxState::Idle,
+        }
+    }
+
+    fn freq_of(&self, bit: bool) -> f32 {
+        if bit { self.ch.mark_hz() } else { self.ch.space_hz() }
     }
 }
 
@@ -79,7 +129,7 @@ impl TxModem for V21Tx {
                 TxState::Done => break,
                 TxState::Idle => match src.next_bit() {
                     Some(b) => {
-                        self.freq = Self::freq_of(b);
+                        self.freq = self.freq_of(b);
                         self.state = TxState::Running;
                     }
                     None => {
@@ -98,7 +148,7 @@ impl TxModem for V21Tx {
                         self.clock = c - SAMPLE_RATE;
                         match src.next_bit() {
                             Some(b) => {
-                                self.freq = Self::freq_of(b);
+                                self.freq = self.freq_of(b);
                                 self.phase += TAU * (old * a + self.freq as f64 * (1.0 - a)) / fs;
                             }
                             None => {
@@ -137,10 +187,11 @@ impl TxModem for V21Tx {
 
 const MA_LEN: usize = 8;
 
-/// V.21 channel 2 demodulator.
+/// V.21 FSK demodulator (channel 2 by default; channel 1 for V.8 calling station).
 #[derive(Debug, Clone)]
 pub struct V21Rx {
     m: Modulation,
+    ch: V21Channel,
     lo: Nco,
     lpf: ComplexFir,
     prev: Complex,
@@ -166,19 +217,30 @@ impl Default for V21Rx {
 }
 
 impl V21Rx {
-    /// Demodulator with the default carrier thresholds: ON at -45 dBm0, OFF below -48 dBm0.
+    /// Channel 2 demodulator with the default carrier thresholds: ON at -45 dBm0, OFF below -48 dBm0.
     /// (The detector must be ON for any signal above -43 dBm0 and OFF below -48 dBm0 with at
     /// least 2 dB hysteresis; switching on at -45 dBm0 guarantees the first requirement
     /// despite measurement ripple.)
     pub fn new() -> Self {
-        Self::with_thresholds(-45.0, -48.0)
+        Self::with_channel_and_thresholds(V21Channel::Ch2, -45.0, -48.0)
     }
 
-    /// Demodulator with custom carrier detect thresholds (dBm0).
+    /// Demodulator for a specific V.21 channel with default carrier thresholds.
+    pub fn new_channel(ch: V21Channel) -> Self {
+        Self::with_channel_and_thresholds(ch, -45.0, -48.0)
+    }
+
+    /// Channel 2 demodulator with custom carrier detect thresholds (dBm0).
     pub fn with_thresholds(on_dbm0: f32, off_dbm0: f32) -> Self {
+        Self::with_channel_and_thresholds(V21Channel::Ch2, on_dbm0, off_dbm0)
+    }
+
+    /// Demodulator for a specific V.21 channel and custom carrier detect thresholds (dBm0).
+    pub fn with_channel_and_thresholds(ch: V21Channel, on_dbm0: f32, off_dbm0: f32) -> Self {
         Self {
             m: Modulation::V21,
-            lo: Nco::new(-CENTER_HZ, SAMPLE_RATE as f32),
+            ch,
+            lo: Nco::new(-ch.center_hz(), SAMPLE_RATE as f32),
             lpf: ComplexFir::new(lowpass_fir(63, 330.0, SAMPLE_RATE as f32)),
             prev: Complex::ZERO,
             ma: [0.0; MA_LEN],
@@ -277,8 +339,8 @@ impl RxModem for V21Rx {
     }
 
     fn reset(&mut self) {
-        let (on, off) = (self.on_power, self.off_power);
-        *self = Self::new();
+        let (ch, on, off) = (self.ch, self.on_power, self.off_power);
+        *self = Self::new_channel(ch);
         self.on_power = on;
         self.off_power = off;
     }

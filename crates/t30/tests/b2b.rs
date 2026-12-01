@@ -25,7 +25,15 @@ enum FastKind {
 enum Delivery {
     /// V.21 signal: delivered if the receiver is not idle.
     V21(Event),
-    /// Tone: delivered in Hdlc mode.
+    /// V.8 menu/CJ signal: delivered in V8 mode.
+    V8(Event),
+    /// V.34 Phase 2 complete: delivered directly to node.
+    V34Direct(Event),
+    /// V.34 Control Channel signal: delivered in V34Control or V34Primary mode.
+    V34Ctrl(Event),
+    /// V.34 Primary Channel signal: delivered in V34Primary mode.
+    V34Primary(Event),
+    /// Tone: delivered in Hdlc or V8 mode.
     Tone(Tone),
     /// Start of a fast signal (after training): the receiver must be listening with the
     /// same modulation, training and kind.
@@ -86,6 +94,8 @@ struct Sim {
     imp: Impair,
     images_sent: u32,
     present: [bool; 2],
+    v34_max: [Option<u32>; 2],
+    v34_mod: Option<Modulation>,
 }
 
 fn train_ms(m: Modulation, t: Training) -> u64 {
@@ -97,6 +107,8 @@ fn train_ms(m: Modulation, t: Training) -> u64 {
         Modulation::V27ter4800 => 708,
         Modulation::V27ter2400 => 943,
         Modulation::V21 => 0,
+        m if m.is_v34() => 280,
+        _ => 0,
     }
 }
 
@@ -117,6 +129,8 @@ impl Sim {
             imp,
             images_sent: 0,
             present: [true, true],
+            v34_max: [None, None],
+            v34_mod: None,
         }
     }
 
@@ -261,6 +275,102 @@ impl Sim {
                 }
                 at + 10 - t
             }
+            Command::SendV8Menu { is_jm, v34_hdx } => {
+                if !muted {
+                    self.schedule(
+                        t + 300,
+                        peer,
+                        Delivery::V8(Event::V8MenuReceived { is_jm: *is_jm, v34_hdx: *v34_hdx }),
+                    );
+                }
+                1800
+            }
+            Command::SendV8Cj => {
+                if !muted {
+                    self.schedule(t + 100, peer, Delivery::V8(Event::V8CjReceived));
+                }
+                100
+            }
+            Command::StartV34 { max_bit_rate, .. } => {
+                self.v34_max[i] = Some(*max_bit_rate);
+                if let (Some(a), Some(b)) = (self.v34_max[0], self.v34_max[1]) {
+                    let rate = (a.min(b) / 2400).clamp(1, 14) * 2400;
+                    let m = Modulation::v34_from_rate(rate).unwrap_or(Modulation::V34_14400);
+                    self.v34_mod = Some(m);
+                    for n in 0..2 {
+                        self.schedule(
+                            t + 400,
+                            n,
+                            Delivery::V34Direct(Event::V34Ready { modulation: m, control_rate: 1200 }),
+                        );
+                    }
+                }
+                0
+            }
+            Command::SendV34Control { frames } => {
+                let mut at = t + 120;
+                if !muted {
+                    self.schedule(t + 40, peer, Delivery::V34Ctrl(Event::CarrierUp { fast: false }));
+                }
+                for f in frames {
+                    at += bits_ms((f.len() + 3) * 8, 1200);
+                    if muted {
+                        continue;
+                    }
+                    let r: f64 = self.rng.random();
+                    if r < self.imp.hdlc_drop {
+                        continue;
+                    }
+                    let crc_ok = r >= self.imp.hdlc_drop + self.imp.hdlc_bad;
+                    let mut data = f.clone();
+                    if !crc_ok && data.len() > 3 {
+                        data[3] ^= 0x55;
+                    }
+                    self.schedule(at, peer, Delivery::V34Ctrl(Event::HdlcFrame { data, crc_ok, fast: false }));
+                }
+                if !muted {
+                    self.schedule(at + 20, peer, Delivery::V34Ctrl(Event::CarrierDown { fast: false }));
+                }
+                at + 30 - t
+            }
+            Command::SendV34Primary { frames } => {
+                let m = self.v34_mod.unwrap_or(Modulation::V34_33600);
+                let rate = m.bit_rate();
+                let mut at = t + 280 + 60;
+                if !muted {
+                    self.schedule(t + 100, peer, Delivery::V34Primary(Event::CarrierUp { fast: true }));
+                    self.schedule(t + 280, peer, Delivery::V34Primary(Event::TrainingSucceeded));
+                }
+                let loss = if i == 0 { self.imp.ecm_loss.get(&m).copied().unwrap_or(0.0) } else { 0.0 };
+                for f in frames {
+                    at += bits_ms((f.len() + 3) * 8, rate);
+                    if muted {
+                        continue;
+                    }
+                    let is_fcd = f.len() > 2 && f[2] == 0x06;
+                    if is_fcd && self.rng.random::<f64>() < loss {
+                        continue;
+                    }
+                    self.schedule(
+                        at,
+                        peer,
+                        Delivery::V34Primary(Event::HdlcFrame { data: f.clone(), crc_ok: true, fast: true }),
+                    );
+                }
+                if !muted {
+                    self.schedule(at + 10, peer, Delivery::V34Primary(Event::CarrierDown { fast: true }));
+                }
+                at + 10 - t
+            }
+            Command::V34RateStepDown { max_bit_rate } => {
+                let rate = (*max_bit_rate / 2400).clamp(1, 14) * 2400;
+                let m = Modulation::v34_from_rate(rate).unwrap_or(Modulation::V34_2400);
+                self.v34_mod = Some(m);
+                if !muted {
+                    self.schedule(t + 100, peer, Delivery::V34Direct(Event::V34RateChanged { modulation: m }));
+                }
+                120
+            }
             Command::Receive(_) | Command::Finished => 0,
         }
     }
@@ -268,6 +378,17 @@ impl Sim {
     fn pump(&mut self, i: usize) {
         while let Some(c) = self.nodes[i].session.poll_command() {
             self.nodes[i].commands.push(c.clone());
+            // V.8 full-duplex commands interrupt in-flight ANSam / V.8 menu without TxDone.
+            match &c {
+                Command::SendV8Menu { .. } | Command::SendV8Cj => {
+                    self.nodes[i].busy_until = None;
+                    self.nodes[i].queue.clear();
+                }
+                Command::StartV34 { role: Role::Receiver, .. } => {
+                    self.nodes[i].busy_until = None;
+                }
+                _ => {}
+            }
             self.nodes[i].queue.push_back(c);
         }
         while let Some(n) = self.nodes[i].session.poll_notification() {
@@ -283,6 +404,9 @@ impl Sim {
                     self.nodes[i].queue.clear();
                 }
                 Command::SendTone(Tone::Cng) => {}
+                c @ Command::StartV34 { .. } => {
+                    let _ = self.start_tx(i, &c);
+                }
                 c => {
                     let d = self.start_tx(i, &c);
                     self.nodes[i].busy_until = Some(self.now + d);
@@ -303,8 +427,27 @@ impl Sim {
                 }
                 ev
             }
+            Delivery::V8(ev) => {
+                if mode != RxMode::V8 {
+                    return;
+                }
+                ev
+            }
+            Delivery::V34Direct(ev) => ev,
+            Delivery::V34Ctrl(ev) => {
+                if !matches!(mode, RxMode::V34Control | RxMode::V34Primary) {
+                    return;
+                }
+                ev
+            }
+            Delivery::V34Primary(ev) => {
+                if mode != RxMode::V34Primary {
+                    return;
+                }
+                ev
+            }
             Delivery::Tone(t) => {
-                if mode != RxMode::Hdlc {
+                if !matches!(mode, RxMode::Hdlc | RxMode::V8) {
                     return;
                 }
                 Event::ToneDetected(t)
@@ -445,7 +588,7 @@ impl Sim {
             .commands
             .iter()
             .map(|c| match c {
-                Command::SendHdlc { frames } => {
+                Command::SendHdlc { frames } | Command::SendV34Control { frames } => {
                     frames.iter().filter(|f| f.len() > 2 && f[2] & 0xFE == fcf & 0xFE).count()
                 }
                 _ => 0,
@@ -455,6 +598,13 @@ impl Sim {
 }
 
 fn cfg(role: Role, id: &str) -> Config {
+    let mut c = Config::new(role, id);
+    c.max_speed = MaxSpeed::V17_14400;
+    c.codec = Arc::new(RawCodec);
+    c
+}
+
+fn cfg_v34(role: Role, id: &str) -> Config {
     let mut c = Config::new(role, id);
     c.codec = Arc::new(RawCodec);
     c
@@ -910,4 +1060,78 @@ fn command_sequences() {
     let (tr, frames) = ecm.expect("ecm frames");
     assert_eq!(tr, Training::Short);
     assert_eq!(&frames[frames.len() - 3..], &[vec![0xFF, 0x13, 0x86], vec![0xFF, 0x13, 0x86], vec![0xFF, 0x13, 0x86]]);
+}
+
+#[test]
+fn v34_33600_multi_page_ecm() {
+    let doc = pages(3, Resolution::Fine);
+    let sim = run_pair(
+        cfg_v34(Role::Sender, "+49 34 111"),
+        cfg_v34(Role::Receiver, "+49 34 222"),
+        doc.clone(),
+        Impair::default(),
+        101,
+    );
+    assert!(sim.outcome(0).success, "{:?}", sim.outcome(0));
+    assert!(sim.outcome(1).success, "{:?}", sim.outcome(1));
+    assert_eq!(sim.outcome(0).pages, 3);
+    assert_eq!(sim.outcome(1).pages, 3);
+    let n = negotiated(&sim, 0);
+    assert_eq!(n.modulation, Modulation::V34_33600);
+    assert!(n.ecm);
+    assert_eq!(negotiated(&sim, 1), n);
+    assert_pages_equal(&sim.received_pages(1), &doc);
+    // No TCF should be transmitted in T.30 Annex F V.34 mode.
+    assert!(!sim.nodes[0].commands.iter().any(|c| matches!(c, Command::SendTcf { .. })));
+}
+
+#[test]
+fn v34_rate_stepdown_on_repeated_ppr() {
+    let doc = pages(1, Resolution::Fine);
+    let mut imp = Impair::default();
+    imp.ecm_loss.insert(Modulation::V34_33600, 1.0);
+    let sim = run_pair(
+        cfg_v34(Role::Sender, "1"),
+        cfg_v34(Role::Receiver, "2"),
+        doc.clone(),
+        imp,
+        102,
+    );
+    assert!(sim.outcome(0).success, "{:?}", sim.outcome(0));
+    assert!(sim.outcome(1).success, "{:?}", sim.outcome(1));
+    assert_eq!(sim.fallbacks(0), vec![Modulation::V34_31200]);
+    assert_eq!(negotiated(&sim, 0).modulation, Modulation::V34_31200);
+    assert_eq!(negotiated(&sim, 1).modulation, Modulation::V34_31200);
+    assert_pages_equal(&sim.received_pages(1), &doc);
+    // Step-down uses V34RateStepDown rather than legacy CTC.
+    assert!(sim.nodes[0].commands.iter().any(|c| matches!(c, Command::V34RateStepDown { max_bit_rate: 31200 })));
+    assert_eq!(sim.count_frames(0, 0x12), 0);
+}
+
+#[test]
+fn v34_falls_back_to_v17_both_directions() {
+    let doc = pages(1, Resolution::Fine);
+    // V.34 sender -> legacy V.17 receiver
+    let sim1 = run_pair(
+        cfg_v34(Role::Sender, "1"),
+        cfg(Role::Receiver, "2"),
+        doc.clone(),
+        Impair::default(),
+        103,
+    );
+    assert!(sim1.outcome(0).success && sim1.outcome(1).success);
+    assert_eq!(negotiated(&sim1, 0).modulation, Modulation::V17_14400);
+    assert_pages_equal(&sim1.received_pages(1), &doc);
+
+    // Legacy V.17 sender -> V.34 receiver
+    let sim2 = run_pair(
+        cfg(Role::Sender, "1"),
+        cfg_v34(Role::Receiver, "2"),
+        doc.clone(),
+        Impair::default(),
+        104,
+    );
+    assert!(sim2.outcome(0).success && sim2.outcome(1).success);
+    assert_eq!(negotiated(&sim2, 0).modulation, Modulation::V17_14400);
+    assert_pages_equal(&sim2.received_pages(1), &doc);
 }

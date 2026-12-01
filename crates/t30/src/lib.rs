@@ -40,6 +40,9 @@ pub enum Tone {
     Cng,
     /// Called terminal identification, 2100 Hz for ~3 s.
     Ced,
+    /// ITU-T V.8 modified answer tone: 2100 Hz with 15 Hz AM and 180° phase reversals
+    /// every 450 ms (signals V.8 / V.34 Super G3 capability).
+    Ansam,
 }
 
 /// Maximum modem speed the user allows (Settings → Fax → Max speed).
@@ -47,12 +50,79 @@ pub enum Tone {
 #[serde(rename_all = "snake_case")]
 pub enum MaxSpeed {
     #[default]
+    V34_33600,
+    V34_31200,
+    V34_28800,
+    V34_26400,
+    V34_24000,
+    V34_21600,
+    V34_19200,
+    V34_16800,
+    V34_14400,
     V17_14400,
     V17_12000,
     V29_9600,
     V29_7200,
     V27ter4800,
     V27ter2400,
+}
+
+impl MaxSpeed {
+    /// Whether this speed cap permits V.34 (Super G3) negotiation.
+    pub const fn allows_v34(self) -> bool {
+        matches!(
+            self,
+            MaxSpeed::V34_33600
+                | MaxSpeed::V34_31200
+                | MaxSpeed::V34_28800
+                | MaxSpeed::V34_26400
+                | MaxSpeed::V34_24000
+                | MaxSpeed::V34_21600
+                | MaxSpeed::V34_19200
+                | MaxSpeed::V34_16800
+                | MaxSpeed::V34_14400
+        )
+    }
+
+    /// Maximum bit rate in bit/s.
+    pub const fn max_bit_rate(self) -> u32 {
+        match self {
+            MaxSpeed::V34_33600 => 33600,
+            MaxSpeed::V34_31200 => 31200,
+            MaxSpeed::V34_28800 => 28800,
+            MaxSpeed::V34_26400 => 26400,
+            MaxSpeed::V34_24000 => 24000,
+            MaxSpeed::V34_21600 => 21600,
+            MaxSpeed::V34_19200 => 19200,
+            MaxSpeed::V34_16800 => 16800,
+            MaxSpeed::V34_14400 | MaxSpeed::V17_14400 => 14400,
+            MaxSpeed::V17_12000 => 12000,
+            MaxSpeed::V29_9600 => 9600,
+            MaxSpeed::V29_7200 => 7200,
+            MaxSpeed::V27ter4800 => 4800,
+            MaxSpeed::V27ter2400 => 2400,
+        }
+    }
+
+    /// Best matching `MaxSpeed` at or below `bps` (for V.34-capable transports).
+    pub const fn from_v34_bit_rate(bps: u32) -> Self {
+        match bps {
+            33600.. => MaxSpeed::V34_33600,
+            31200..33600 => MaxSpeed::V34_31200,
+            28800..31200 => MaxSpeed::V34_28800,
+            26400..28800 => MaxSpeed::V34_26400,
+            24000..26400 => MaxSpeed::V34_24000,
+            21600..24000 => MaxSpeed::V34_21600,
+            19200..21600 => MaxSpeed::V34_19200,
+            16800..19200 => MaxSpeed::V34_16800,
+            14400..16800 => MaxSpeed::V34_14400,
+            12000..14400 => MaxSpeed::V17_12000,
+            9600..12000 => MaxSpeed::V29_9600,
+            7200..9600 => MaxSpeed::V29_7200,
+            4800..7200 => MaxSpeed::V27ter4800,
+            _ => MaxSpeed::V27ter2400,
+        }
+    }
 }
 
 /// Session configuration.
@@ -65,6 +135,9 @@ pub struct Config {
     pub max_speed: MaxSpeed,
     /// Offer/use error correction mode.
     pub ecm: bool,
+    /// Enable ITU-T V.8 negotiation for V.34 (Super G3). Effective only when `ecm` is
+    /// true and `max_speed.allows_v34()` is true.
+    pub v8_enabled: bool,
     /// Allowed compressions (in order of preference best-first). MMR requires ECM.
     pub compressions: Vec<Compression>,
     /// Resolutions we accept when receiving.
@@ -73,11 +146,11 @@ pub struct Config {
     pub send_cng: bool,
     /// Overall timeout T1 (ms) waiting for the remote fax to appear (35 s by spec).
     pub t1_ms: u64,
-    /// Receiving: silence after the call is answered before CED. T.30 asks for 1.8 to
+    /// Receiving: silence after the call is answered before CED/ANSam. T.30 asks for 1.8 to
     /// 2.5 s; some senders never respond when the answer tone starts right away.
     pub answer_silence_ms: u32,
-    /// Receiving: send CED before the first DIS. Turned off when the session is restarted
-    /// on another transport (T.38 switch), where the caller already heard it.
+    /// Receiving: send CED/ANSam before the first DIS. Turned off when the session is restarted
+    /// on another transport (T.38 v0 switch), where the caller already heard it.
     pub send_ced: bool,
     /// Page coder/decoder. Defaults to [`T4Codec`] (`mecofax_t4`); tests can inject their
     /// own.
@@ -91,6 +164,7 @@ impl Config {
             local_id: local_id.into(),
             max_speed: MaxSpeed::default(),
             ecm: true,
+            v8_enabled: true,
             compressions: vec![Compression::MMR, Compression::MR, Compression::MH],
             accept_resolutions: vec![Resolution::Standard, Resolution::Fine, Resolution::SuperFine],
             send_cng: true,
@@ -99,6 +173,12 @@ impl Config {
             send_ced: true,
             codec: Arc::new(T4Codec),
         }
+    }
+
+    /// Whether V.34 (T.30 Annex F) negotiation is permitted by this configuration.
+    /// Per ITU-T T.30 Annex F, ECM is mandatory for V.34.
+    pub fn v34_allowed(&self) -> bool {
+        self.v8_enabled && self.ecm && self.max_speed.allows_v34()
     }
 }
 
@@ -110,7 +190,8 @@ pub enum Command {
     /// Transmit a tone. Cng repeats (0.5 s on / 3 s off) until the next *transmit*
     /// command (or `Finished`) and never produces TxDone; `Receive` commands do not stop
     /// it (the sender listens for DIS while sending CNG: the engine emits `Receive(Hdlc)`
-    /// and then `SendTone(Cng)`). Ced is ~3 s and then completes with TxDone.
+    /// and then `SendTone(Cng)`). Ced and Ansam are ~3 s and complete with TxDone
+    /// (Ansam may be interrupted early by `SendV8Menu`).
     SendTone(Tone),
     /// Transmit silence for the given duration, then TxDone.
     Silence { ms: u32 },
@@ -127,6 +208,22 @@ pub enum Command {
     /// TxDone. Includes the RCP frames at the end (the engine supplies them). Over audio
     /// the frames are preceded by ~200 ms of flags after the modem training.
     SendEcmFrames { modulation: Modulation, training: mecofax_dsp::Training, frames: Vec<Vec<u8>> },
+    /// Transmit a V.8 Call Menu (`is_jm = false`, caller) or Joint Menu (`is_jm = true`,
+    /// answerer). Interrupts any active ANSam/silence and completes with TxDone unless
+    /// interrupted by `SendV8Cj` or `StartV34`.
+    SendV8Menu { is_jm: bool, v34_hdx: bool },
+    /// Transmit the V.8 `CJ` confirmation (caller), interrupting any active CM.
+    SendV8Cj,
+    /// Enter V.34 half-duplex Phase 2/3 startup (line probing + MPh over audio, or
+    /// `v34-cntl-channel-1200` + `v34-pri-rate` over T.38 v3). Emits `Event::V34Ready`
+    /// (or `Event::V34Failed`) and `Event::TxDone`.
+    StartV34 { role: Role, max_bit_rate: u32 },
+    /// Transmit T.30 control HDLC frames over the V.34 Control Channel (1200 bit/s).
+    SendV34Control { frames: Vec<Vec<u8>> },
+    /// Transmit ECM HDLC frames (FCD + RCP) over the V.34 Primary Channel.
+    SendV34Primary { frames: Vec<Vec<u8>> },
+    /// Step down the V.34 primary channel rate (T.30 Annex F §F.3.2.2) after repeated PPRs.
+    V34RateStepDown { max_bit_rate: u32 },
     /// Start listening. Replaces the previous receive mode. Re-issuing the same fast mode
     /// means "wait for a new carrier" (e.g. the next ECM block or page).
     Receive(RxMode),
@@ -141,6 +238,13 @@ pub enum RxMode {
     Idle,
     /// V.21 HDLC control frames (and tones like CED/CNG which are reported as events).
     Hdlc,
+    /// V.8 negotiation (ANSam/CED detection + V.21 Ch1/Ch2 CM/JM/CJ) in parallel with
+    /// legacy V.21 HDLC so fallback to a non-V.8 peer is seamless.
+    V8,
+    /// V.34 Control Channel (1200 bit/s HDLC control frames).
+    V34Control,
+    /// V.34 Primary Channel (ECM HDLC frames) in parallel with V.34 Control Channel.
+    V34Primary,
     /// TCF with the given modem: report `Event::TcfResult` when the carrier drops.
     /// The front-end should also listen to V.21 in parallel and report HDLC (some
     /// senders re-send DCS).
@@ -159,7 +263,17 @@ pub enum Event {
     /// The last transmit command completed.
     TxDone,
     ToneDetected(Tone),
-    /// A carrier appeared (`fast` = the high-speed modem, else V.21).
+    /// A V.8 menu was decoded: `is_jm = false` for CM (from caller), `true` for JM (from answerer).
+    V8MenuReceived { is_jm: bool, v34_hdx: bool },
+    /// V.8 `CJ` confirmation received (answerer may enter V.34 Phase 2).
+    V8CjReceived,
+    /// V.34 Phase 2/3 startup succeeded with the negotiated primary modulation and control rate.
+    V34Ready { modulation: Modulation, control_rate: u32 },
+    /// V.34 primary channel rate changed (e.g. after a control-channel rate step-down).
+    V34RateChanged { modulation: Modulation },
+    /// V.34 Phase 2/3 startup failed.
+    V34Failed,
+    /// A carrier appeared (`fast` = the high-speed modem, else V.21 / V.34 control).
     CarrierUp { fast: bool },
     /// Fast modem training succeeded (data follows).
     TrainingSucceeded,

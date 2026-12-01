@@ -27,8 +27,9 @@ MecoFax is a web fax server written in pure Rust. It registers with a SIP server
 │ Bitmap                        │ re-INVITE    │                  │   (uses dsp)       │
 │                               │              │                  ├────────────────────┤
 │                               │              │                  │ crates/dsp: G.711, │
-│                               │              │                  │ tones, HDLC, V.21, │
-│                               │              │                  │ V.27ter, V.29, V.17│
+│                               │              │                  │ tones, HDLC, V.8,  │
+│                               │              │                  │ V.21, V.27ter,     │
+│                               │              │                  │ V.29, V.17, V.34   │
 └───────────────────────────────┴──────────────┴──────────────────┴────────────────────┘
 ```
 

@@ -140,6 +140,15 @@ export function regTone(s: RegState): 'ok' | 'warn' | 'bad' | 'off' {
 }
 
 export const SPEEDS: { value: MaxSpeed; bps: number; label: string }[] = [
+  { value: 'v34_33600', bps: 33600, label: 'V.34 · 33.600' },
+  { value: 'v34_31200', bps: 31200, label: 'V.34 · 31.200' },
+  { value: 'v34_28800', bps: 28800, label: 'V.34 · 28.800' },
+  { value: 'v34_26400', bps: 26400, label: 'V.34 · 26.400' },
+  { value: 'v34_24000', bps: 24000, label: 'V.34 · 24.000' },
+  { value: 'v34_21600', bps: 21600, label: 'V.34 · 21.600' },
+  { value: 'v34_19200', bps: 19200, label: 'V.34 · 19.200' },
+  { value: 'v34_16800', bps: 16800, label: 'V.34 · 16.800' },
+  { value: 'v34_14400', bps: 14400, label: 'V.34 · 14.400' },
   { value: 'v17_14400', bps: 14400, label: 'V.17 · 14.400' },
   { value: 'v17_12000', bps: 12000, label: 'V.17 · 12.000' },
   { value: 'v29_9600', bps: 9600, label: 'V.29 · 9.600' },
@@ -159,7 +168,7 @@ export function speedLabel(v: MaxSpeed): string {
  * Rough transmission time estimate in seconds.
  * Typical compressed text page ≈ 25–35 kbit (standard), ×2 for fine, ×4 for super fine.
  */
-export function estimateSeconds(pages: number, resolution: string, bps = 14400): number {
+export function estimateSeconds(pages: number, resolution: string, bps = 33600): number {
   const perPageBits = resolution === 'standard' ? 30000 : resolution === 'fine' ? 60000 : 120000;
   const setup = 25; // dialing, negotiation, training
   return Math.round(setup + (pages * perPageBits) / bps + pages * 2);

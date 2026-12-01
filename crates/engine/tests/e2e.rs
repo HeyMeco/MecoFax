@@ -5,15 +5,15 @@ use std::time::Duration;
 use mecofax_engine::*;
 use mecofax_sip::{Codec, T38Mode, Transport as SipTransport};
 
-struct AcceptAll;
+struct AcceptAll(MaxSpeed);
 impl IncomingPolicy for AcceptAll {
     fn decide(&self, _a: &str, _called: &str, _caller: &str) -> IncomingDecision {
-        IncomingDecision::Answer { delay: Duration::ZERO, options: opts("+49 30 222") }
+        IncomingDecision::Answer { delay: Duration::ZERO, options: opts("+49 30 222", self.0) }
     }
 }
 
-fn opts(id: &str) -> FaxOptions {
-    FaxOptions { station_id: id.into(), ecm: true, max_speed: MaxSpeed::V17_14400, allow_2d_compression: true, answer_tone: true }
+fn opts(id: &str, max_speed: MaxSpeed) -> FaxOptions {
+    FaxOptions { station_id: id.into(), ecm: true, max_speed, allow_2d_compression: true, answer_tone: true }
 }
 
 fn account(id: &str, user: &str, peer_port: u16, t38: T38Mode) -> AccountConfig {
@@ -57,16 +57,34 @@ fn page(seed: u32) -> Bitmap {
     b
 }
 
-async fn fax(base: u16, a_t38: T38Mode, b_t38: T38Mode, expect: Transport) {
+async fn fax(
+    base: u16,
+    a_t38: T38Mode,
+    b_t38: T38Mode,
+    a_speed: MaxSpeed,
+    b_speed: MaxSpeed,
+    expect: Transport,
+    expect_rate: u32,
+) {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_test_writer()
         .try_init();
     let (pa, pb) = (base, base + 1);
-    let (ea, mut rxa) =
-        Engine::start(sip(pa, base + 100), vec![account("a", "alice", pb, a_t38)], Arc::new(AcceptAll)).await.unwrap();
-    let (eb, mut rxb) =
-        Engine::start(sip(pb, base + 200), vec![account("b", "bob", pa, b_t38)], Arc::new(AcceptAll)).await.unwrap();
+    let (ea, mut rxa) = Engine::start(
+        sip(pa, base + 100),
+        vec![account("a", "alice", pb, a_t38)],
+        Arc::new(AcceptAll(a_speed)),
+    )
+    .await
+    .unwrap();
+    let (eb, mut rxb) = Engine::start(
+        sip(pb, base + 200),
+        vec![account("b", "bob", pa, b_t38)],
+        Arc::new(AcceptAll(b_speed)),
+    )
+    .await
+    .unwrap();
     let pages = vec![page(0), page(1)];
     ea.send(SendRequest {
         job_id: "j1".into(),
@@ -74,7 +92,7 @@ async fn fax(base: u16, a_t38: T38Mode, b_t38: T38Mode, expect: Transport) {
         from_number: None,
         destination: "100".into(),
         pages: pages.clone(),
-        options: opts("+49 30 111"),
+        options: opts("+49 30 111", a_speed),
         ring_timeout: Duration::from_secs(20),
     });
     let result = tokio::time::timeout(Duration::from_secs(120), async {
@@ -100,10 +118,12 @@ async fn fax(base: u16, a_t38: T38Mode, b_t38: T38Mode, expect: Transport) {
     assert!(result.success, "send failed: {result:?}");
     assert_eq!(result.pages_sent, 2);
     assert_eq!(result.info.transport, Some(expect));
+    assert_eq!(result.info.bit_rate, Some(expect_rate));
     assert_eq!(result.info.remote_id.as_deref(), Some("+49 30 222"));
     assert!(received.failure.is_none(), "{:?}", received.failure);
     assert_eq!(received.pages.len(), 2);
     assert_eq!(received.pages[1], pages[1]);
+    assert_eq!(received.info.bit_rate, Some(expect_rate));
     assert_eq!(received.info.remote_id.as_deref(), Some("+49 30 111"));
     ea.shutdown().await;
     eb.shutdown().await;
@@ -111,11 +131,26 @@ async fn fax(base: u16, a_t38: T38Mode, b_t38: T38Mode, expect: Transport) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn g711_fax_between_two_engines() {
-    fax(26060, T38Mode::Off, T38Mode::Off, Transport::G711).await;
+    fax(26060, T38Mode::Off, T38Mode::Off, MaxSpeed::V17_14400, MaxSpeed::V17_14400, Transport::G711, 14400).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn t38_fax_between_two_engines() {
     // The receiving side initiates the T.38 re-INVITE right after answering.
-    fax(27060, T38Mode::Accept, T38Mode::Initiate, Transport::T38).await;
+    fax(27060, T38Mode::Accept, T38Mode::Initiate, MaxSpeed::V17_14400, MaxSpeed::V17_14400, Transport::T38, 14400).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn g711_v34_33600_fax_between_two_engines() {
+    fax(28060, T38Mode::Off, T38Mode::Off, MaxSpeed::V34_33600, MaxSpeed::V34_33600, Transport::G711, 33600).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t38_v3_v34_33600_fax_between_two_engines() {
+    fax(29060, T38Mode::Accept, T38Mode::Initiate, MaxSpeed::V34_33600, MaxSpeed::V34_33600, Transport::T38, 33600).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t38_v34_falls_back_to_v17_peer() {
+    fax(30060, T38Mode::Accept, T38Mode::Initiate, MaxSpeed::V34_33600, MaxSpeed::V17_14400, Transport::T38, 14400).await;
 }

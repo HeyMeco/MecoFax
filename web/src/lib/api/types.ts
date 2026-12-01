@@ -42,7 +42,22 @@ export interface ApiToken {
 }
 
 // ---------- Settings ----------
-export type MaxSpeed = 'v17_14400' | 'v17_12000' | 'v29_9600' | 'v29_7200' | 'v27ter4800' | 'v27ter2400';
+export type MaxSpeed =
+  | 'v34_33600'
+  | 'v34_31200'
+  | 'v34_28800'
+  | 'v34_26400'
+  | 'v34_24000'
+  | 'v34_21600'
+  | 'v34_19200'
+  | 'v34_16800'
+  | 'v34_14400'
+  | 'v17_14400'
+  | 'v17_12000'
+  | 'v29_9600'
+  | 'v29_7200'
+  | 'v27ter4800'
+  | 'v27ter2400';
 export type Resolution = 'standard' | 'fine' | 'super_fine';
 export type Dither = 'threshold' | 'floyd_steinberg' | 'ordered';
 export type Fit = 'contain' | 'width' | 'actual';

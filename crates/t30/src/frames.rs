@@ -364,6 +364,20 @@ pub fn modulation_name(m: Modulation) -> &'static str {
         Modulation::V17_9600 => "V.17 9600",
         Modulation::V17_12000 => "V.17 12000",
         Modulation::V17_14400 => "V.17 14400",
+        Modulation::V34_2400 => "V.34 2400",
+        Modulation::V34_4800 => "V.34 4800",
+        Modulation::V34_7200 => "V.34 7200",
+        Modulation::V34_9600 => "V.34 9600",
+        Modulation::V34_12000 => "V.34 12000",
+        Modulation::V34_14400 => "V.34 14400",
+        Modulation::V34_16800 => "V.34 16800",
+        Modulation::V34_19200 => "V.34 19200",
+        Modulation::V34_21600 => "V.34 21600",
+        Modulation::V34_24000 => "V.34 24000",
+        Modulation::V34_26400 => "V.34 26400",
+        Modulation::V34_28800 => "V.34 28800",
+        Modulation::V34_31200 => "V.34 31200",
+        Modulation::V34_33600 => "V.34 33600",
     }
 }
 
@@ -668,6 +682,7 @@ impl Dis {
                 Modulation::V27ter4800 => self.v27ter,
                 Modulation::V27ter2400 => true,
                 Modulation::V21 => false,
+                _ => false,
             })
             .collect()
     }
@@ -819,6 +834,7 @@ impl Default for Dcs {
 }
 
 /// 4-bit data signalling rate code `b11 + 2*b12 + 4*b13 + 8*b14` used in DCS and CTC.
+/// Per T.30 Annex F, bits 11–14 are set to 0000 for V.34 (rate is set by V.34 control channel).
 pub fn rate_code(m: Modulation) -> u8 {
     match m {
         Modulation::V27ter2400 | Modulation::V21 => 0,
@@ -829,6 +845,8 @@ pub fn rate_code(m: Modulation) -> u8 {
         Modulation::V17_12000 => 10,
         Modulation::V17_9600 => 9,
         Modulation::V17_7200 => 11,
+        m if m.is_v34() => 0,
+        _ => 0,
     }
 }
 

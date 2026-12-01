@@ -65,11 +65,30 @@ pub struct Fax {
     pub default_fit: String,
     pub default_auto_rotate: bool,
 }
+/// Allowed `fax.max_speed` values (Super G3 V.34 down to V.27ter).
+pub const VALID_MAX_SPEEDS: &[&str] = &[
+    "v34_33600",
+    "v34_31200",
+    "v34_28800",
+    "v34_26400",
+    "v34_24000",
+    "v34_21600",
+    "v34_19200",
+    "v34_16800",
+    "v34_14400",
+    "v17_14400",
+    "v17_12000",
+    "v29_9600",
+    "v29_7200",
+    "v27ter4800",
+    "v27ter2400",
+];
+
 impl Default for Fax {
     fn default() -> Self {
         Fax {
             ecm: true,
-            max_speed: "v17_14400".into(),
+            max_speed: "v34_33600".into(),
             allow_2d_compression: true,
             default_resolution: "fine".into(),
             header_enabled: true,
@@ -337,16 +356,7 @@ pub fn validate(s: &Settings) -> Vec<(String, &'static str)> {
     if jiff::tz::TimeZone::get(&s.general.time_zone).is_err() {
         bad("general.time_zone", "invalid");
     }
-    if ![
-        "v17_14400",
-        "v17_12000",
-        "v29_9600",
-        "v29_7200",
-        "v27ter4800",
-        "v27ter2400",
-    ]
-    .contains(&s.fax.max_speed.as_str())
-    {
+    if !VALID_MAX_SPEEDS.contains(&s.fax.max_speed.as_str()) {
         bad("fax.max_speed", "invalid");
     }
     if !["standard", "fine", "super_fine"].contains(&s.fax.default_resolution.as_str()) {

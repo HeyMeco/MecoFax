@@ -194,6 +194,7 @@ fn generate_and_reparse() {
 
     let p = T38Params {
         version: 2,
+        max_bit_rate: 14400,
         error_correction: ErrorCorrection::Redundancy(3),
         ..sdp::t38_offer_params()
     };
@@ -224,4 +225,35 @@ fn malformed_sdp() {
     let s =
         SessionDescription::parse("v=0\r\nc=IN IP4 1.2.3.4\r\nm=audio 0 RTP/AVP 8\r\n").unwrap();
     assert!(s.audio().is_none());
+}
+
+#[test]
+fn t38_v3_v34_negotiation_and_legacy_fallback() {
+    // V.34 offerer (v3, 33600) <-> V.34 answerer (v3, 33600) -> v3, 33600
+    let offer = sdp::t38_offer_params();
+    assert_eq!(offer.version, 3);
+    assert_eq!(offer.max_bit_rate, 33600);
+    let (ans, sess) = sdp::t38_answer(&offer);
+    assert_eq!(ans.version, 3);
+    assert_eq!(ans.max_bit_rate, 33600);
+    assert_eq!(sess.version, 3);
+    assert_eq!(sess.max_bit_rate, 33600);
+
+    // V.34 offerer (v3, 33600) <-> local cap 28800 -> v3, 28800
+    let (ans, sess) = sdp::t38_answer_for(&offer, 28800);
+    assert_eq!(ans.version, 3);
+    assert_eq!(ans.max_bit_rate, 28800);
+    assert_eq!(sess.version, 3);
+    assert_eq!(sess.max_bit_rate, 28800);
+
+    // V.34 offerer (v3, 33600) <-> FRITZ!Box answering v1/14400 -> session drops to v0/14400
+    let fritz_ans = T38Params { version: 1, max_bit_rate: 14400, ..offer.clone() };
+    let sess = sdp::session_params(&offer, &fritz_ans);
+    assert_eq!(sess.version, 0);
+    assert_eq!(sess.max_bit_rate, 14400);
+
+    // Non-V.34 offer (max_bit_rate 14400) -> offers v0 directly
+    let v17_offer = sdp::t38_offer_params_for(14400);
+    assert_eq!(v17_offer.version, 0);
+    assert_eq!(v17_offer.max_bit_rate, 14400);
 }

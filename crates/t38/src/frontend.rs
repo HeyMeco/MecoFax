@@ -25,11 +25,15 @@
 //! the remote's `T38FaxMaxDatagram`. TCF with `transferredTCF` is sent as 1.5 s of zero
 //! octets; with `localTCF` only the training indicator and, 1.5 s later, the sig-end.
 
-use crate::ifp::{DataField, DataType, FieldType, IfpPacket, Indicator, MsgType};
+use crate::ifp::{
+    DataField, DataType, FieldType, IfpPacket, Indicator, MsgType, decode_v34_rate,
+    encode_v34_rate,
+};
 use crate::udptl::{UdptlDecoder, UdptlEncoder};
 use crate::{ErrorCorrection, RateManagement, T38Params};
+use mecofax_dsp::v8::V8Menu;
 use mecofax_dsp::{Modulation, Training};
-use mecofax_t30::{Command, Event, RxMode, Tone};
+use mecofax_t30::{Command, Event, Role, RxMode, Tone};
 use std::collections::VecDeque;
 use tracing::{debug, trace, warn};
 
@@ -112,10 +116,14 @@ fn data_type_modulation(d: DataType) -> Option<Modulation> {
 #[derive(Debug)]
 enum Step {
     Ifp(IfpPacket),
+    /// Emit a local event (e.g. virtual V.8 CJ completion after sending T.38 JM).
+    Emit(Event),
     /// Report `TxDone`; the job continues (signal tail).
     TxDone,
     /// End of the job; reports `TxDone` unless already reported.
     Done,
+    /// End of the job without emitting `TxDone` (e.g. `StartV34`).
+    FinishSilent,
 }
 
 #[derive(Debug)]
@@ -182,6 +190,12 @@ pub struct T38FrontEnd {
     hold_since: Option<u64>,
     /// Packets were lost right before the current packet (taints a carrier started now).
     loss_pending: bool,
+    // V.8 / V.34 (T.38 v3) state
+    v34_local_max: Option<u32>,
+    v34_remote_rate: Option<u32>,
+    v34_negotiated: Option<Modulation>,
+    v34_ready_sent: bool,
+    v34_wait_deadline: Option<u64>,
     events: Vec<Event>,
 }
 
@@ -210,6 +224,11 @@ impl T38FrontEnd {
             last_indicator: None,
             hold_since: None,
             loss_pending: false,
+            v34_local_max: None,
+            v34_remote_rate: None,
+            v34_negotiated: None,
+            v34_ready_sent: false,
+            v34_wait_deadline: None,
             events: Vec::new(),
         }
     }
@@ -244,9 +263,43 @@ impl T38FrontEnd {
                 }
             }
             cmd => {
-                if self.job.as_ref().is_some_and(|j| j.endless) {
-                    self.job = None;
-                    self.last_end = now_ms;
+                // V.8 full-duplex transitions interrupt in-flight ANSam / V.8 menu without TxDone.
+                match &cmd {
+                    Command::SendV8Menu { .. } | Command::SendV8Cj => {
+                        self.job = None;
+                        self.last_end = now_ms;
+                        self.queue.retain(|c| {
+                            !matches!(
+                                c,
+                                Command::SendTone(Tone::Ansam)
+                                    | Command::Silence { .. }
+                                    | Command::SendV8Menu { .. }
+                            )
+                        });
+                    }
+                    Command::StartV34 { role, max_bit_rate } => {
+                        if *role == Role::Receiver {
+                            self.job = None;
+                            self.last_end = now_ms;
+                        }
+                        let local = ((*max_bit_rate).min(self.params.max_bit_rate) / 2400)
+                            .clamp(1, 14)
+                            * 2400;
+                        self.v34_local_max = Some(local);
+                        self.v34_wait_deadline = Some(now_ms + 400);
+                    }
+                    Command::V34RateStepDown { max_bit_rate } => {
+                        let rate = ((*max_bit_rate).min(self.params.max_bit_rate) / 2400)
+                            .clamp(1, 14)
+                            * 2400;
+                        self.v34_negotiated = Modulation::v34_from_rate(rate);
+                    }
+                    _ => {
+                        if self.job.as_ref().is_some_and(|j| j.endless) {
+                            self.job = None;
+                            self.last_end = now_ms;
+                        }
+                    }
                 }
                 self.queue.push_back(cmd);
                 self.start_next(now_ms);
@@ -299,6 +352,7 @@ impl T38FrontEnd {
             let (at, step) = job.steps.pop_front().expect("step");
             match step {
                 Step::Ifp(p) => self.send_ifp(&p, out),
+                Step::Emit(e) => ev.push(e),
                 Step::TxDone => {
                     job.reported = true;
                     ev.push(Event::TxDone);
@@ -311,7 +365,25 @@ impl T38FrontEnd {
                         ev.push(Event::TxDone);
                     }
                 }
+                Step::FinishSilent => {
+                    self.job = None;
+                    self.last_end = at;
+                    self.try_emit_v34_ready(&mut ev);
+                }
             }
+        }
+        // V.34 startup fallback timeout (if peer omitted v34-pri-rate)
+        if let Some(deadline) = self.v34_wait_deadline
+            && now_ms >= deadline
+            && !self.v34_ready_sent
+            && self.v34_local_max.is_some()
+        {
+            self.v34_wait_deadline = None;
+            let rate = self.v34_local_max.unwrap();
+            let m = Modulation::v34_from_rate(rate).unwrap_or(Modulation::V34_14400);
+            self.v34_negotiated = Some(m);
+            self.v34_ready_sent = true;
+            ev.push(Event::V34Ready { modulation: m, control_rate: 1200 });
         }
         // receive timeouts
         if let Some(since) = self.hold_since
@@ -353,9 +425,26 @@ impl T38FrontEnd {
             upd(Some(self.last_end));
         }
         upd(self.hold_since.map(|s| s + self.cfg.reorder_hold_ms as u64));
+        if !self.v34_ready_sent {
+            upd(self.v34_wait_deadline);
+        }
         upd(self.v21_deadline());
         upd(self.fast_deadline());
         t
+    }
+
+    fn try_emit_v34_ready(&mut self, out: &mut Vec<Event>) {
+        if self.v34_ready_sent {
+            return;
+        }
+        if let (Some(local), Some(remote)) = (self.v34_local_max, self.v34_remote_rate) {
+            let rate = (local.min(remote) / 2400).clamp(1, 14) * 2400;
+            let m = Modulation::v34_from_rate(rate).unwrap_or(Modulation::V34_14400);
+            self.v34_negotiated = Some(m);
+            self.v34_ready_sent = true;
+            self.v34_wait_deadline = None;
+            out.push(Event::V34Ready { modulation: m, control_rate: 1200 });
+        }
     }
 
     // -------------------------------------------------------------------------------
@@ -443,6 +532,11 @@ impl T38FrontEnd {
                 self.indicator_steps(Indicator::Ced, t0, &mut steps);
                 steps.push_back((t0 + self.cfg.ced_ms as u64, Step::Done));
             }
+            Command::SendTone(Tone::Ansam) => {
+                let ind = if self.version >= 3 { Indicator::V8Ansam } else { Indicator::Ced };
+                self.indicator_steps(ind, t0, &mut steps);
+                steps.push_back((t0 + self.cfg.ced_ms as u64, Step::Done));
+            }
             Command::Silence { ms } => {
                 if self.signal_on {
                     self.indicator_steps(Indicator::NoSignal, t0, &mut steps);
@@ -504,6 +598,68 @@ impl T38FrontEnd {
                 let end = self.packetize(&units, dt, true, start, &mut steps);
                 self.trailer(end, &mut steps);
             }
+            Command::SendV8Menu { is_jm, v34_hdx } => {
+                let menu = if v34_hdx { V8Menu::fax_v34_hdx() } else { V8Menu::fax_no_v34() };
+                let ft = if is_jm { FieldType::JmMessage } else { FieldType::CmMessage };
+                self.indicator_steps(Indicator::V8Signal, t0, &mut steps);
+                steps.push_back((
+                    t0 + 20,
+                    Step::Ifp(IfpPacket::data(
+                        DataType::V8,
+                        vec![DataField::new(ft, menu.encode_octets())],
+                    )),
+                ));
+                if is_jm {
+                    // ITU-T T.38 v3 §D.2.3.1: CJ is not sent over IP; transition after JM.
+                    steps.push_back((t0 + 40, Step::Emit(Event::V8CjReceived)));
+                    steps.push_back((t0 + 40, Step::Done));
+                } else {
+                    steps.push_back((t0 + 1500, Step::Done));
+                }
+            }
+            Command::SendV8Cj => {
+                // T.38 v3 does not send V.8 CJ over IP; complete immediately.
+                steps.push_back((t0, Step::Done));
+            }
+            Command::StartV34 { max_bit_rate, .. } => {
+                let rate =
+                    (max_bit_rate.min(self.params.max_bit_rate) / 2400).clamp(1, 14) * 2400;
+                self.indicator_steps(Indicator::V34CntlChannel1200, t0, &mut steps);
+                steps.push_back((
+                    t0 + 20,
+                    Step::Ifp(IfpPacket::data(
+                        DataType::V34PriRate,
+                        vec![DataField::new(FieldType::V34Rate, encode_v34_rate(rate))],
+                    )),
+                ));
+                steps.push_back((t0 + 40, Step::FinishSilent));
+            }
+            Command::SendV34Control { frames } => {
+                self.indicator_steps(Indicator::V34CntlChannel1200, t0, &mut steps);
+                let units = hdlc_units(&frames);
+                let end = self.packetize(&units, DataType::V34Cc1200, true, t0 + 40, &mut steps);
+                self.trailer(end, &mut steps);
+            }
+            Command::SendV34Primary { frames } => {
+                self.indicator_steps(Indicator::V34PriChannel, t0, &mut steps);
+                let units = hdlc_units(&frames);
+                let end = self.packetize(&units, DataType::V34PriCh, true, t0 + 120, &mut steps);
+                self.trailer(end, &mut steps);
+            }
+            Command::V34RateStepDown { max_bit_rate } => {
+                let rate =
+                    (max_bit_rate.min(self.params.max_bit_rate) / 2400).clamp(1, 14) * 2400;
+                self.indicator_steps(Indicator::V34CcRetrain, t0, &mut steps);
+                steps.push_back((
+                    t0 + 40,
+                    Step::Ifp(IfpPacket::data(
+                        DataType::V34PriRate,
+                        vec![DataField::new(FieldType::V34Rate, encode_v34_rate(rate))],
+                    )),
+                ));
+                self.indicator_steps(Indicator::V34CntlChannel1200, t0 + 60, &mut steps);
+                steps.push_back((t0 + 80, Step::Done));
+            }
             Command::Receive(_) | Command::Finished => {
                 steps.push_back((t0, Step::Done));
             }
@@ -553,7 +709,13 @@ impl T38FrontEnd {
         start: u64,
         steps: &mut VecDeque<(u64, Step)>,
     ) -> u64 {
-        let rate = data_type_modulation(dt).map_or(300, |m| m.bit_rate()) as u64;
+        let rate = match dt {
+            DataType::V34Cc1200 => 1200u64,
+            DataType::V34PriCh => {
+                self.v34_negotiated.map_or(self.params.max_bit_rate, |m| m.bit_rate()) as u64
+            }
+            _ => data_type_modulation(dt).map_or(300, |m| m.bit_rate()) as u64,
+        };
         let slice = if dt == DataType::V21 {
             self.cfg.v21_slice_ms
         } else {
@@ -692,16 +854,34 @@ impl T38FrontEnd {
     }
 
     fn emit(&self, ev: Event, out: &mut Vec<Event>) {
-        let ok = match self.mode {
-            RxMode::Idle => false,
-            RxMode::Hdlc => match &ev {
-                Event::CarrierUp { fast } | Event::CarrierDown { fast } => !fast,
-                Event::HdlcFrame { fast, .. } => !fast,
-                Event::ToneDetected(_) => true,
-                _ => false,
-            },
-            _ => true,
-        };
+        let always = matches!(
+            ev,
+            Event::V34Ready { .. } | Event::V34RateChanged { .. } | Event::V34Failed
+        );
+        let ok = always
+            || match self.mode {
+                RxMode::Idle => false,
+                RxMode::Hdlc => match &ev {
+                    Event::CarrierUp { fast } | Event::CarrierDown { fast } => !fast,
+                    Event::HdlcFrame { fast, .. } => !fast,
+                    Event::ToneDetected(_) => true,
+                    _ => false,
+                },
+                RxMode::V8 => match &ev {
+                    Event::CarrierUp { fast } | Event::CarrierDown { fast } => !fast,
+                    Event::HdlcFrame { fast, .. } => !fast,
+                    Event::ToneDetected(_)
+                    | Event::V8MenuReceived { .. }
+                    | Event::V8CjReceived => true,
+                    _ => false,
+                },
+                RxMode::V34Control => match &ev {
+                    Event::CarrierUp { fast } | Event::CarrierDown { fast } => !fast,
+                    Event::HdlcFrame { fast, .. } => !fast,
+                    _ => false,
+                },
+                _ => true,
+            };
         if ok {
             out.push(ev);
         } else {
@@ -823,10 +1003,12 @@ impl T38FrontEnd {
                 }
             }
             RxMode::Image { .. } => out.push(Event::ImageData(data.to_vec())),
-            RxMode::EcmImage { .. } => {
+            RxMode::EcmImage { .. } | RxMode::V34Primary => {
                 trace!(len = data.len(), "non-ECM data in ECM mode ignored");
             }
-            RxMode::Idle | RxMode::Hdlc => f.unclaimed.extend_from_slice(data),
+            RxMode::Idle | RxMode::Hdlc | RxMode::V8 | RxMode::V34Control => {
+                f.unclaimed.extend_from_slice(data);
+            }
         }
     }
 
@@ -921,21 +1103,30 @@ impl T38FrontEnd {
                     Indicator::Cng | Indicator::Ced | Indicator::V8Ansam => {
                         self.v21_down(out);
                         self.fast_down(out);
-                        let tone = if i == Indicator::Cng {
-                            Tone::Cng
-                        } else {
-                            Tone::Ced
+                        let tone = match i {
+                            Indicator::Cng => Tone::Cng,
+                            Indicator::V8Ansam if self.mode == RxMode::V8 => Tone::Ansam,
+                            _ => Tone::Ced,
                         };
                         self.emit(Event::ToneDetected(tone), out);
                     }
                     Indicator::V8Signal => {}
-                    Indicator::V21Preamble => {
+                    Indicator::V34CcRetrain => {
+                        self.fast_down(out);
+                        self.v21_down(out);
+                    }
+                    Indicator::V21Preamble | Indicator::V34CntlChannel1200 => {
                         self.fast_down(out);
                         if let Some(v) = self.v21.as_mut() {
                             v.last_ms = now;
                             v.busy = true;
                         }
                         self.v21_up(now, out);
+                    }
+                    Indicator::V34PriChannel => {
+                        self.v21_down(out);
+                        self.fast_down(out);
+                        self.fast_up(now, self.v34_negotiated, out);
                     }
                     _ => {
                         self.v21_down(out);
@@ -944,14 +1135,54 @@ impl T38FrontEnd {
                     }
                 }
             }
+            MsgType::Data(DataType::V8) => {
+                self.last_indicator = None;
+                // V.8 CM/JM octets are NOT bit-reversed in T.38.
+                for f in pkt.fields {
+                    match f.field_type {
+                        FieldType::CmMessage | FieldType::JmMessage => {
+                            let is_jm = f.field_type == FieldType::JmMessage;
+                            if let Some(menu) = V8Menu::decode_octets(&f.data) {
+                                self.emit(
+                                    Event::V8MenuReceived { is_jm, v34_hdx: menu.v34_hdx },
+                                    out,
+                                );
+                            }
+                        }
+                        _ => trace!(field = ?f, "ignored V.8 field"),
+                    }
+                }
+            }
+            MsgType::Data(DataType::V34PriRate) => {
+                self.last_indicator = None;
+                // V.34 rate octets (e.g. b"336") are NOT bit-reversed in T.38.
+                for f in pkt.fields {
+                    if f.field_type == FieldType::V34Rate
+                        && let Some(rate) = decode_v34_rate(&f.data)
+                    {
+                        self.v34_remote_rate = Some(rate);
+                        if !self.v34_ready_sent {
+                            self.try_emit_v34_ready(out);
+                        } else if let Some(m) = Modulation::v34_from_rate(rate) {
+                            self.v34_negotiated = Some(m);
+                            out.push(Event::V34RateChanged { modulation: m });
+                        }
+                    }
+                }
+            }
             MsgType::Data(dt) => {
                 self.last_indicator = None;
-                let fast = dt != DataType::V21;
+                let fast = !matches!(dt, DataType::V21 | DataType::V34Cc1200);
                 if fast {
                     if self.v21.is_some() {
                         self.v21_down(out);
                     }
-                    self.fast_up(now, data_type_modulation(dt), out);
+                    let m = if dt == DataType::V34PriCh {
+                        self.v34_negotiated
+                    } else {
+                        data_type_modulation(dt)
+                    };
+                    self.fast_up(now, m, out);
                     if let Some(f) = self.fast.as_mut() {
                         f.last_ms = now;
                     }
@@ -973,9 +1204,21 @@ impl T38FrontEnd {
     }
 
     fn process_field(&mut self, fast: bool, mut f: DataField, out: &mut Vec<Event>) {
-        // T.38 octets are MSB-first in transmission order; convert to LSB-first.
-        for b in &mut f.data {
-            *b = b.reverse_bits();
+        // T.38 HDLC / T.4 octets are MSB-first in transmission order; convert to LSB-first.
+        // V.8 and V.34 rate fields are NOT bit-reversed.
+        if matches!(
+            f.field_type,
+            FieldType::HdlcData
+                | FieldType::HdlcFcsOk
+                | FieldType::HdlcFcsBad
+                | FieldType::HdlcFcsOkSigEnd
+                | FieldType::HdlcFcsBadSigEnd
+                | FieldType::T4NonEcmData
+                | FieldType::T4NonEcmSigEnd
+        ) {
+            for b in &mut f.data {
+                *b = b.reverse_bits();
+            }
         }
         match f.field_type {
             FieldType::HdlcData => {
@@ -1041,7 +1284,7 @@ impl T38FrontEnd {
 fn is_fast_mode(m: RxMode) -> bool {
     matches!(
         m,
-        RxMode::Tcf { .. } | RxMode::Image { .. } | RxMode::EcmImage { .. }
+        RxMode::Tcf { .. } | RxMode::Image { .. } | RxMode::EcmImage { .. } | RxMode::V34Primary
     )
 }
 

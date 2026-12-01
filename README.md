@@ -8,12 +8,13 @@ faxes into a web inbox. It was inspired by scanserv.js and FRITZ!Fax.
 
 ![Dashboard](web/screenshots/dashboard-light.png)
 
-- **Pure Rust, no `unsafe`, no C.** Every crate has `#![forbid(unsafe_code)]`. The fax modems (V.21, V.27ter,
-  V.29, V.17), T.30 with ECM, T.4/T.6 coding, T.38/UDPTL, SIP, PDF rendering and the database (SQLite file
-  format via `turso_core`) are all Rust. The Docker build sets `CC=/bin/false`, so it would fail if anything
-  tried to compile C.
+- **Pure Rust, no `unsafe`, no C.** Every crate has `#![forbid(unsafe_code)]`. The fax modems (V.8, V.21,
+  V.27ter, V.29, V.17, V.34), T.30 with ECM and Annex F, T.4/T.6 coding, T.38/UDPTL (v0–v3), SIP, PDF rendering
+  and the database (SQLite file format via `turso_core`) are all Rust. The Docker build sets `CC=/bin/false`,
+  so it would fail if anything tried to compile C.
 - **G.711 and T.38**, in both directions, with automatic switching (re-INVITE) and fallback.
-  Speeds go up to V.17 14 400 bit/s, with ECM and MH/MR/MMR compression.
+  Speeds go up to V.34 (Super G3) 33 600 bit/s over both G.711 and T.38 v3, with automatic fallback to
+  V.17 14 400 bit/s and T.38 v0, ECM, and MH/MR/MMR compression.
 - **Several lines and numbers.** Multiple SIP accounts, each with any number of fax numbers. Per number you
   can set receive/send, caller ID, a dial prefix, a station ID and forwarding rules.
 - **Web UI in German and English.** A setup wizard with a FRITZ!Box guide and live line status, then:
@@ -92,9 +93,9 @@ curl -H "Authorization: Bearer mfx_…" \
 
 | Crate | Purpose |
 |---|---|
-| `crates/dsp` | G.711, tones, HDLC, V.21, V.27ter, V.29, V.17 (TCM/Viterbi) modems |
+| `crates/dsp` | G.711, tones, HDLC, V.8, V.21, V.27ter, V.29, V.17, V.34 (Super G3, 4D Wei TCM / shell mapping) modems |
 | `crates/t4` | MH/MR/MMR (T.4/T.6) codec |
-| `crates/t30` | Sans-IO T.30 engine with ECM, plus the G.711 audio front-end |
+| `crates/t30` | Sans-IO T.30 engine with ECM & Annex F (V.34), plus the G.711 audio front-end |
 | `crates/t38` | T.38 IFP (ASN.1 PER, v0–3), UDPTL with redundancy and FEC, T.38 front-end |
 | `crates/sip` | SIP user agent on `rsipstack`: registration, calls, RTP, jitter buffer, STUN, T.38 re-INVITE |
 | `crates/render` | PDF (hayro), image and text rasterizing, cover page, header line, PNG/PDF/TIFF output |
