@@ -12,6 +12,7 @@ pub mod error;
 pub mod events;
 pub mod forwarding;
 pub mod inbox;
+pub mod memo;
 pub mod jobs;
 pub mod logs;
 pub mod mail;

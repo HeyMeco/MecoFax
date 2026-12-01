@@ -9,9 +9,9 @@ pub use mecofax_render::{
 };
 pub use mecofax_t4::{Bitmap, Resolution, WIDTH_A4};
 
-/// A loaded source document. Not required to be `Send`: load and rasterize inside one
-/// blocking task.
-pub trait Document {
+/// A loaded source document. `Send + Sync` so one parsed document can be shared by
+/// rasterization tasks running in parallel.
+pub trait Document: Send + Sync {
     fn kind(&self) -> SourceKind;
     fn page_count(&self) -> usize;
     fn rasterize(&self, index: usize, opts: &RasterOptions) -> Result<Vec<Bitmap>, RenderError>;

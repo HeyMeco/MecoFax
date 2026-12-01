@@ -13,6 +13,9 @@ RUN npm run build
 # ---------- Rust (cross-compiled on the build platform, fully static musl binary) ----------
 FROM --platform=$BUILDPLATFORM rust:1-bookworm AS build
 ARG TARGETARCH
+# Extra rustc flags, e.g. to build for one machine instead of any CPU of the architecture:
+#   --build-arg EXTRA_RUSTFLAGS="-C target-cpu=cortex-a76"   (RK3588; also runs on its A55 cores)
+ARG EXTRA_RUSTFLAGS=""
 RUN case "$TARGETARCH" in \
       amd64) echo x86_64-unknown-linux-musl > /target ;; \
       arm64) echo aarch64-unknown-linux-musl > /target ;; \
@@ -32,6 +35,7 @@ RUN mkdir -p /musl-stubs && printf '!<arch>\n' > /musl-stubs/libdl.a
 ENV RUSTFLAGS="-C linker=rust-lld -C link-self-contained=yes -C target-feature=+crt-static -L native=/musl-stubs"
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/src/target,id=target-$TARGETARCH,sharing=locked \
+    RUSTFLAGS="$RUSTFLAGS $EXTRA_RUSTFLAGS" \
     cargo build --release --locked -p mecofax --target "$(cat /target)" \
  && cp "target/$(cat /target)/release/mecofax" /mecofax \
  && mkdir /empty

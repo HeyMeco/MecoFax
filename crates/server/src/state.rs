@@ -27,6 +27,8 @@ pub struct Inner {
     pub cfg: Config,
     pub db: Db,
     pub renderer: Arc<dyn Renderer>,
+    /// Memoized rendering work and the CPU limit for it.
+    pub render_cache: crate::compose::RenderCache,
     pub events: EventHub,
     pub logs: LogBuffer,
     pub backend: OnceLock<Arc<dyn FaxBackend>>,
@@ -110,6 +112,7 @@ impl AppState {
                 ]
             }),
             accounts_lock: tokio::sync::Mutex::new(()),
+            render_cache: crate::compose::RenderCache::new(),
         }));
         st.refresh_policy().await?;
         Ok((st, jrx))

@@ -44,8 +44,10 @@ uuid = { version = "1", features = ["v4", "serde"] }
 rand = "0.9"
 
 [profile.release]
-lto = "thin"
-codegen-units = 4
+# Whole-program optimization: the modems, T.4/T.6 codecs and the rasterizer are hot loops
+# spread over several crates.
+lto = "fat"
+codegen-units = 1
 strip = true
 
 [profile.dev.package."*"]

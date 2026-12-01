@@ -367,11 +367,33 @@ pub async fn draft_render(
     Ok(Json(json!({"pages": pages, "page_count": c.pages.len()})))
 }
 
-async fn final_pages(st: &AppState, d: &Draft) -> ApiResult<Vec<render::Bitmap>> {
-    let (c, recipient, sender) = compose_draft(st, d).await?;
-    let s = st.settings();
-    let ctx = compose::header_ctx(&s, &recipient, &d.subject, sender.as_ref(), util::now());
-    compose::apply_headers(&st.renderer, &s, d.options.header, ctx, c.pages).await
+/// Identifies a draft's final pages: its content, the settings and the minute (the header
+/// line shows the time).
+fn final_key(st: &AppState, d: &Draft) -> ApiResult<String> {
+    Ok(format!(
+        "draft:{}:{}:{}",
+        serde_json::to_string(d)?,
+        serde_json::to_string(&st.settings())?,
+        util::now().as_second() / 60
+    ))
+}
+
+/// The pages exactly as faxed. Composed once per `key` even when many previews of the
+/// same draft are requested at the same time.
+async fn final_pages(
+    st: &AppState,
+    d: &Draft,
+    key: &str,
+) -> ApiResult<std::sync::Arc<Vec<render::Bitmap>>> {
+    st.render_cache
+        .final_pages(key, || async {
+            let (c, recipient, sender) = compose_draft(st, d).await?;
+            let s = st.settings();
+            let ctx =
+                compose::header_ctx(&s, &recipient, &d.subject, sender.as_ref(), util::now());
+            compose::apply_headers(&st.renderer, &s, d.options.header, ctx, c.pages).await
+        })
+        .await
 }
 
 pub async fn draft_preview(
@@ -381,20 +403,15 @@ pub async fn draft_preview(
     q: Q,
 ) -> ApiResult<Response> {
     let d = load_draft(&st, &id).await?;
-    let mut pages = final_pages(&st, &d).await?;
-    if i >= pages.len() {
-        return Err(ApiError::not_found("page"));
-    }
     let w = q_str(&q, "w").and_then(|w| w.parse().ok()).unwrap_or(300);
-    let minute = util::now().as_second() / 60;
-    let key = format!(
-        "draft:{}:{}:{i}:{minute}",
-        serde_json::to_string(&d)?,
-        serde_json::to_string(&st.settings())?
-    );
-    Ok(png_response(
-        compose::preview(&st, &key, pages.swap_remove(i), w).await?,
-    ))
+    let final_key = final_key(&st, &d)?;
+    let key = format!("{final_key}:{i}");
+    if let Some(png) = compose::cached_preview(&st, &key, w).await {
+        return Ok(png_response(png));
+    }
+    let pages = final_pages(&st, &d, &final_key).await?;
+    let page = pages.get(i).cloned().ok_or_else(|| ApiError::not_found("page"))?;
+    Ok(png_response(compose::preview(&st, &key, page, w).await?))
 }
 
 pub async fn draft_pdf(
@@ -404,10 +421,11 @@ pub async fn draft_pdf(
     q: Q,
 ) -> ApiResult<Response> {
     let d = load_draft(&st, &id).await?;
-    let pages = final_pages(&st, &d).await?;
+    let pages = final_pages(&st, &d, &final_key(&st, &d)?).await?;
     if pages.is_empty() {
         return Err(ApiError::validation(&[("items", "required")]));
     }
+    let pages = pages.as_ref().clone();
     let title = if d.subject.is_empty() {
         "Fax".to_string()
     } else {

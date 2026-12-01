@@ -3,7 +3,7 @@
 
 use crate::RenderError;
 use crate::gray::Gray;
-use mecofax_t4::{Bitmap, Compression, DecodeOptions, EncodeOptions, Resolution};
+use mecofax_t4::{Bitmap, Compression, DecodeOptions, Resolution};
 
 const MAX_PAGES: usize = 2000;
 
@@ -367,18 +367,10 @@ pub(crate) fn write(pages: &[Bitmap]) -> Vec<u8> {
     out.extend_from_slice(&0u32.to_le_bytes()); // first IFD offset, patched below
     let mut prev_next_ptr = 4usize;
     let total = pages.len() as u16;
-    for (i, page) in pages.iter().enumerate() {
-        let mut data = mecofax_t4::encode(
-            page,
-            &EncodeOptions {
-                compression: Compression::MMR,
-                min_bits_per_row: 0,
-                end_of_page: true,
-            },
-        );
-        mecofax_t4::reverse_bits(&mut data);
+    let encoded = crate::output::encode_pages_mmr(pages);
+    for (i, (page, data)) in pages.iter().zip(&encoded).enumerate() {
         let strip_off = out.len() as u32;
-        out.extend_from_slice(&data);
+        out.extend_from_slice(data);
         if out.len() % 2 == 1 {
             out.push(0);
         }

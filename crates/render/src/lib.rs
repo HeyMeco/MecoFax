@@ -9,6 +9,7 @@ mod cover;
 mod gray;
 mod images;
 mod output;
+pub mod par;
 mod pdf;
 mod textdoc;
 mod tiff;

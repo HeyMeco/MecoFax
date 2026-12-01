@@ -9,8 +9,11 @@ use jiff::Timestamp;
 use serde::Serialize;
 
 use crate::error::{ApiError, ApiResult};
+use crate::memo::Memo;
 use crate::models::{CoverOptions, DraftItem, DraftOptions, Number, Recipient, SipAccount, Upload};
-use crate::render::{self, Bitmap, CoverPage, HeaderLine, RasterOptions, RenderError, Renderer};
+use crate::render::{
+    self, Bitmap, CoverPage, Document, HeaderLine, RasterOptions, RenderError, Renderer,
+};
 use crate::settings::Settings;
 use crate::state::AppState;
 use crate::templates::{self, HeaderCtx};
@@ -190,7 +193,94 @@ fn sanitize_filename(f: &str) -> String {
     }
 }
 
-/// Rasterize one source page of an upload (cached on disk).
+/// Shared state of the rendering pipeline: what keeps every core busy with *different*
+/// work. Parsed documents, rasterized pages and composed drafts are memoized (bounded,
+/// single-flight), and CPU-heavy work is limited to the number of cores minus one, so
+/// rendering a large document cannot starve a fax call in progress.
+pub struct RenderCache {
+    /// Parsed uploads by id; sized by the upload's bytes.
+    docs: Memo<Arc<dyn Document>>,
+    /// Rasterized source pages by raster key; sized by bitmap bytes.
+    pages: Memo<Arc<Vec<Bitmap>>>,
+    /// Final pages of a draft (cover, headers) by draft/settings/minute; sized by bytes.
+    finals: Memo<Arc<Vec<Bitmap>>>,
+    cpu: Arc<tokio::sync::Semaphore>,
+}
+
+fn bitmap_bytes(pages: &[Bitmap]) -> usize {
+    pages.iter().map(|p| p.data.len() + 64).sum()
+}
+
+impl Default for RenderCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RenderCache {
+    pub fn new() -> Self {
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        Self {
+            docs: Memo::new(128 << 20),
+            pages: Memo::new(96 << 20),
+            finals: Memo::new(96 << 20),
+            cpu: Arc::new(tokio::sync::Semaphore::new(cores.saturating_sub(1).max(1))),
+        }
+    }
+
+    /// Final pages of a draft, composed once per key however many requests ask.
+    pub async fn final_pages<Fut>(
+        &self,
+        key: &str,
+        compose: impl FnOnce() -> Fut,
+    ) -> ApiResult<Arc<Vec<Bitmap>>>
+    where
+        Fut: std::future::Future<Output = ApiResult<Vec<Bitmap>>>,
+    {
+        let key = util::sha256_hex(key.as_bytes());
+        self.finals
+            .get_or_try(&key, |p| bitmap_bytes(p), || async { compose().await.map(Arc::new) })
+            .await
+    }
+}
+
+/// Run CPU-heavy work on the blocking pool, at most (cores - 1) at a time.
+pub async fn cpu<T: Send + 'static>(
+    st: &AppState,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> ApiResult<T> {
+    let _permit = st
+        .render_cache
+        .cpu
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))
+}
+
+/// The parsed upload (loaded once, shared by all its pages).
+async fn document(st: &AppState, upload: &Upload) -> ApiResult<Arc<dyn Document>> {
+    st.render_cache
+        .docs
+        .get_or_try(&upload.id, |_| (upload.size as usize).max(1), || async {
+            let bytes = tokio::fs::read(st.upload_path(&upload.id))
+                .await
+                .map_err(|_| ApiError::not_found("upload file"))?;
+            let renderer = st.renderer.clone();
+            let fname = upload.filename.clone();
+            cpu(st, move || renderer.load(bytes, Some(&fname)))
+                .await?
+                .map(Arc::<dyn Document>::from)
+                .map_err(render_error)
+        })
+        .await
+}
+
+/// Rasterize one source page of an upload (cached in memory and on disk; concurrent
+/// requests for the same page share one rendering).
 pub async fn rasterize(
     st: &AppState,
     upload_id: &str,
@@ -204,32 +294,38 @@ pub async fn rasterize(
         )
         .as_bytes(),
     );
-    let cache = st.cache_dir().join("raster").join(format!("{key}.mfxb"));
-    if let Ok(p) = render::read_pages(&cache) {
-        return Ok(p);
-    }
-    let upload = get_upload(st, upload_id)
-        .await?
-        .ok_or_else(|| ApiError::not_found("upload"))?;
-    if page >= upload.source_pages {
-        return Err(ApiError::not_found("page"));
-    }
-    let bytes = tokio::fs::read(st.upload_path(upload_id))
-        .await
-        .map_err(|_| ApiError::not_found("upload file"))?;
-    let renderer = st.renderer.clone();
-    let fname = upload.filename.clone();
-    let pages = tokio::task::spawn_blocking(move || -> Result<Vec<Bitmap>, RenderError> {
-        let doc = renderer.load(bytes, Some(&fname))?;
-        doc.rasterize(page as usize, &opts)
-    })
-    .await
-    .map_err(|e| ApiError::internal(e.to_string()))?
-    .map_err(render_error)?;
-    if let Err(e) = render::write_pages(&cache, &pages) {
-        tracing::warn!("raster cache write failed: {e:#}");
-    }
-    Ok(pages)
+    let pages = st
+        .render_cache
+        .pages
+        .get_or_try(&key, |p| bitmap_bytes(p), || async {
+            let cache = st.cache_dir().join("raster").join(format!("{key}.mfxb"));
+            let path = cache.clone();
+            if let Ok(Ok(p)) = tokio::task::spawn_blocking(move || render::read_pages(&path)).await
+            {
+                return Ok(Arc::new(p));
+            }
+            let upload = get_upload(st, upload_id)
+                .await?
+                .ok_or_else(|| ApiError::not_found("upload"))?;
+            if page >= upload.source_pages {
+                return Err(ApiError::not_found("page"));
+            }
+            let doc = document(st, &upload).await?;
+            let pages = Arc::new(
+                cpu(st, move || doc.rasterize(page as usize, &opts))
+                    .await?
+                    .map_err(render_error)?,
+            );
+            let to_disk = pages.clone();
+            tokio::task::spawn_blocking(move || {
+                if let Err(e) = render::write_pages(&cache, &to_disk) {
+                    tracing::warn!("raster cache write failed: {e:#}");
+                }
+            });
+            Ok(pages)
+        })
+        .await?;
+    Ok(pages.as_ref().clone())
 }
 
 // ------------------------------------------------------------------ composition
@@ -267,9 +363,14 @@ pub async fn compose(st: &AppState, input: &ComposeInput<'_>) -> ApiResult<Compo
     let s = st.settings();
     let mut pages = Vec::new();
     let mut info = Vec::new();
-    for (i, item) in input.items.iter().enumerate() {
+    // All source pages at once: they render in parallel across the cores.
+    let rasterized = futures::future::try_join_all(input.items.iter().map(|item| {
         let opts = raster_options(input.options, &item.rotation);
-        for p in rasterize(st, &item.upload_id, item.source_page, opts).await? {
+        rasterize(st, &item.upload_id, item.source_page, opts)
+    }))
+    .await?;
+    for (i, item_pages) in rasterized.into_iter().enumerate() {
+        for p in item_pages {
             pages.push(p);
             info.push(PageInfo {
                 kind: "page",
@@ -353,10 +454,10 @@ pub async fn apply_headers(
     let template = s.fax.header_template.clone();
     tokio::task::spawn_blocking(move || {
         let total = pages.len() as u32;
-        for (i, p) in pages.iter_mut().enumerate() {
+        mecofax_render::par::par_for_each_mut(&mut pages, |i, p| {
             let h: HeaderLine = templates::header_line(&template, &ctx, i as u32 + 1, total);
             renderer.draw_header(p, &h);
-        }
+        });
         pages
     })
     .await
@@ -364,19 +465,27 @@ pub async fn apply_headers(
 }
 
 /// PNG preview of a page, cached by `key`.
+fn preview_path(st: &AppState, key: &str, width: u32) -> PathBuf {
+    st.cache_dir().join("preview").join(format!(
+        "{}-{}.png",
+        util::sha256_hex(key.as_bytes()),
+        width.clamp(50, 1728)
+    ))
+}
+
+/// A preview that is already in the cache (so the page need not be rendered to find out).
+pub async fn cached_preview(st: &AppState, key: &str, width: u32) -> Option<Vec<u8>> {
+    tokio::fs::read(preview_path(st, key, width)).await.ok()
+}
+
 pub async fn preview(st: &AppState, key: &str, page: Bitmap, width: u32) -> ApiResult<Vec<u8>> {
     let width = width.clamp(50, 1728);
-    let path: PathBuf = st
-        .cache_dir()
-        .join("preview")
-        .join(format!("{}-{width}.png", util::sha256_hex(key.as_bytes())));
+    let path = preview_path(st, key, width);
     if let Ok(b) = tokio::fs::read(&path).await {
         return Ok(b);
     }
     let renderer = st.renderer.clone();
-    let png = tokio::task::spawn_blocking(move || renderer.preview_png(&page, width))
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let png = cpu(st, move || renderer.preview_png(&page, width)).await?;
     if let Some(d) = path.parent() {
         let _ = tokio::fs::create_dir_all(d).await;
     }

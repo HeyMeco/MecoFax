@@ -101,21 +101,13 @@ pub(crate) fn pages_to_pdf(pages: &[Bitmap], meta: &PdfMeta) -> Vec<u8> {
         .kids(ids.iter().map(|i| i.0))
         .count(pages.len() as i32);
 
-    for (page, &(page_id, image_id, content_id)) in pages.iter().zip(&ids) {
+    let encoded = encode_pages_mmr(pages);
+    for ((page, data), &(page_id, image_id, content_id)) in pages.iter().zip(&encoded).zip(&ids) {
         let w_pt = page.width as f32 / page.resolution.dpi_x() * 72.0;
         let h_pt = page.height as f32 / page.resolution.dpi_y() * 72.0;
         let name = Name(b"Im0");
 
-        let mut data = mecofax_t4::encode(
-            page,
-            &EncodeOptions {
-                compression: Compression::MMR,
-                min_bits_per_row: 0,
-                end_of_page: true,
-            },
-        );
-        mecofax_t4::reverse_bits(&mut data);
-        let mut image = pdf.image_xobject(image_id, &data);
+        let mut image = pdf.image_xobject(image_id, data);
         image.filter(Filter::CcittFaxDecode);
         image.width(page.width as i32);
         image.height(page.height as i32);
@@ -163,4 +155,20 @@ pub(crate) fn pages_to_pdf(pages: &[Bitmap], meta: &PdfMeta) -> Vec<u8> {
     info.producer(TextStr("MecoFax"));
     info.finish();
     pdf.finish()
+}
+
+/// MMR (T.6) data of each page as stored in PDF/TIFF, encoded in parallel.
+pub(crate) fn encode_pages_mmr(pages: &[Bitmap]) -> Vec<Vec<u8>> {
+    crate::par::par_map(pages, |page| {
+        let mut data = mecofax_t4::encode(
+            page,
+            &EncodeOptions {
+                compression: Compression::MMR,
+                min_bits_per_row: 0,
+                end_of_page: true,
+            },
+        );
+        mecofax_t4::reverse_bits(&mut data);
+        data
+    })
 }
