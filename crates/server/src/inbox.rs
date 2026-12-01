@@ -248,7 +248,7 @@ pub async fn store_received(st: &AppState, rf: ReceivedFax) -> anyhow::Result<Fa
             "failed".into()
         },
         detail: fax.failure.as_ref().map(|f| f.code.clone()),
-        info: fax.info.clone(),
+        info: fax.info.summary(),
         job_id: None,
         fax_id: Some(id),
     })

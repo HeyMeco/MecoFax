@@ -370,15 +370,60 @@ function seedContacts() {
   });
 }
 
-function info(r: () => number, remote: string | null, t38: boolean): TransmissionInfo {
+function info(r: () => number, remote: string | null, t38: boolean, pages = 1): TransmissionInfo {
   const fast = r() > 0.25;
+  const v34 = !t38 && r() > 0.6;
+  const ecm = v34 || r() > 0.2;
+  const modulation = v34 ? 'V.34 33600' : fast ? 'V.17 14400' : 'V.29 9600';
+  const resolution = r() > 0.3 ? 'fine' : 'standard';
+  const compression = ecm ? 'MMR' : pickC(r).toUpperCase();
+  let t = 0;
+  const log: { t_ms: number; warn?: boolean; text: string }[] = [];
+  const add = (dt: number, text: string, warn = false) => log.push({ t_ms: (t += dt), text, ...(warn ? { warn } : {}) });
+  add(0, 'call is on G.711 PCMA');
+  if (t38) add(2100, 'remote switched the call to T.38 version 0, max 14400 bit/s');
+  add(10, 'start (Receiver, id "+49 30 1234567")');
+  if (v34) {
+    add(2000, '>> ANSam (V.8 answer tone)');
+    add(900, '<< V.8 CM (V.34 HDX), sending JM');
+    add(400, '>> V.8 JM (V.34 HDX)');
+    add(600, '<< V.8 CJ, starting V.34 Phase 2');
+    add(10, 'V.34 startup, up to 33600 bit/s');
+    add(3800, 'V.34 ready: V.34 33600, control channel 1200 bit/s');
+  }
+  add(2000, `remote id "${remote ?? ''}"`);
+  add(300, `<< DCS ${modulation} ${resolution === 'fine' ? 'Fine' : 'Standard'} ${compression} A4${ecm ? ' ECM' : ''} scan=0ms`);
+  if (!v34) add(1500, 'TCF ok: 2725 octets, zero run 2700 (need 1620)');
+  add(0, `negotiated ${modulation} ${resolution === 'fine' ? 'Fine' : 'Standard'} ${compression} A4${ecm ? ' ECM' : ''} scan=0ms`);
+  add(0, '>> CFR');
+  const bad = r() > 0.8 ? 1 + Math.floor(r() * 30) : 0;
+  for (let p = 0; p < pages; p++) {
+    if (ecm && p === 0 && r() > 0.6) add(3200, '>> PPR (3 of 64 frames missing)');
+    add(5200, `page ${p} received: 1728x${resolution === 'fine' ? 2324 : 1162} ${p === pages - 1 ? bad : 0} bad rows`);
+    add(0, '>> MCF');
+  }
+  add(2900, '<< DCN');
+  add(0, `finished: success=true pages=${pages} error=None`);
+  if (!v34) add(600, `Super G3 (V.34) not used: ${t38 ? 'T.38 below version 3 (max V.17 14400)' : 'answer tone is off, no ANSam sent'}`);
   return {
     remote_id: remote,
-    bit_rate: fast ? 14400 : 9600,
-    ecm: r() > 0.2,
-    compression: pickC(r),
-    resolution: r() > 0.3 ? 'fine' : 'standard',
+    bit_rate: v34 ? 33600 : fast ? 14400 : 9600,
+    ecm,
+    compression,
+    resolution,
     transport: t38 ? 't38' : 'g711',
+    modulation,
+    codec: 'PCMA',
+    t38: t38 ? { version: 0, max_bit_rate: 14400, rate_management: 'transferredTCF', error_correction: 'redundancy', remote_initiated: true } : null,
+    v34: v34 ? 'used' : t38 ? 't38_version' : 'answer_tone_off',
+    fallbacks: !v34 && !fast ? ['V.29 9600'] : [],
+    pages: Array.from({ length: pages }, (_, i) => ({
+      number: i + 1,
+      width: 1728,
+      height: resolution === 'fine' ? 2324 : 1162,
+      bad_rows: i === pages - 1 ? bad : 0,
+    })),
+    log,
   };
 }
 function pickC(r: () => number) {
@@ -449,7 +494,7 @@ function seedFaxes() {
       pages: s.pages,
       status: s.status ?? 'ok',
       failure: s.failure ?? null,
-      info: info(r, remote, t38),
+      info: info(r, remote, t38, s.pages),
       duration_secs: s.pages ? 18 + s.pages * (25 + Math.floor(r() * 20)) : 14,
       read: !!s.read,
       archived: !!s.archived,

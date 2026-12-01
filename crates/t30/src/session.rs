@@ -33,6 +33,21 @@ use mecofax_dsp::Training;
 use mecofax_t4::EncodeOptions;
 use tracing::{debug, info, warn};
 
+/// Log a protocol line (tracing, prefixed with the session tag) and record it as a
+/// [`Notification::Log`] for the application's per-call protocol log.
+macro_rules! tlog {
+    ($self:ident, info, $($arg:tt)*) => {{
+        let text = format!($($arg)*);
+        info!("{} {}", $self.tag(), text);
+        $self.note(Notification::Log { warn: false, text });
+    }};
+    ($self:ident, warn, $($arg:tt)*) => {{
+        let text = format!($($arg)*);
+        warn!("{} {}", $self.tag(), text);
+        $self.note(Notification::Log { warn: true, text });
+    }};
+}
+
 use crate::frames::{
     self, Dcs, Dis, Fcf, Frame, LengthCaps, PageLength, PageWidth, PostCmd, Pps, WidthCaps,
     FALLBACK_ORDER,
@@ -332,7 +347,7 @@ impl Session {
     fn set_remote_id(&mut self, f: &Frame) {
         let id = frames::decode_id(&f.fif);
         if self.remote_id.as_deref() != Some(id.as_str()) {
-            info!("{} remote id \"{}\"", self.tag(), id);
+            tlog!(self, info, "remote id \"{}\"", id);
             self.remote_id = Some(id.clone());
             self.note(Notification::RemoteId(id));
         }
@@ -347,7 +362,7 @@ impl Session {
             width: dcs.width_pels(),
         };
         if self.negotiated.as_ref() != Some(&n) {
-            info!("{} negotiated {}", self.tag(), dcs);
+            tlog!(self, info, "negotiated {}", dcs);
             self.negotiated = Some(n.clone());
             self.note(Notification::Negotiated(n));
         }
@@ -426,7 +441,7 @@ impl Session {
         if role == Role::Receiver
             && let Some((image, bad_rows)) = self.r.pending_bad.take() {
                 let page = self.r.pages;
-                warn!("{} delivering rejected page {} ({} bad rows)", self.tag(), page, bad_rows);
+                tlog!(self, warn, "delivering rejected page {} ({} bad rows)", page, bad_rows);
                 self.note(Notification::PageReceived { page, image, bad_rows });
                 self.note(Notification::PageDone { page });
                 self.r.pages += 1;
@@ -448,9 +463,7 @@ impl Session {
         if !success && self.error.is_none() {
             self.error = Some(FaxError::Protocol("session ended before completion".into()));
         }
-        info!(
-            "{} finished: success={} pages={} error={:?}",
-            self.tag(),
+        tlog!(self, info, "finished: success={} pages={} error={:?}",
             success,
             pages,
             self.error
@@ -487,7 +500,7 @@ impl Session {
     }
 
     fn on_remote_dcn(&mut self) {
-        info!("{} << DCN", self.tag());
+        tlog!(self, info, "<< DCN");
         match self.cfg.role {
             Role::Sender => {
                 let total = self.doc.as_ref().map(|d| d.page_count()).unwrap_or(0);
@@ -546,7 +559,7 @@ impl Session {
             }
             Event::ToneDetected(Tone::Ansam) => {
                 if self.state == St::WaitDis && self.cfg.v34_allowed() && !self.v34_mode {
-                    info!("{} << ANSam, starting V.8 CM", self.tag());
+                    tlog!(self, info, "<< ANSam, starting V.8 CM");
                     self.tx_pending = 1;
                     self.cmds.push_back(Command::SendV8Menu { is_jm: false, v34_hdx: true });
                     self.state = St::SWaitV8Jm;
@@ -556,7 +569,7 @@ impl Session {
             Event::V8MenuReceived { is_jm: true, v34_hdx } => {
                 if self.state == St::SWaitV8Jm {
                     if v34_hdx {
-                        info!("{} << V.8 JM (V.34 HDX), sending CJ + StartV34", self.tag());
+                        tlog!(self, info, "<< V.8 JM (V.34 HDX), sending CJ + StartV34");
                         self.tx_pending = 2;
                         self.cmds.push_back(Command::SendV8Cj);
                         self.cmds.push_back(Command::StartV34 {
@@ -566,7 +579,7 @@ impl Session {
                         self.state = St::WaitV34Ready;
                         self.deadline = Some(now + 10_000);
                     } else {
-                        info!("{} << V.8 JM without V.34 HDX, falling back to V.21", self.tag());
+                        tlog!(self, info, "<< V.8 JM without V.34 HDX, falling back to V.21");
                         self.tx_pending = 0;
                         self.listen(RxMode::Hdlc);
                         self.enter(now, St::WaitDis);
@@ -575,9 +588,7 @@ impl Session {
             }
             Event::V34Ready { modulation, control_rate } => {
                 if self.state == St::WaitV34Ready {
-                    info!(
-                        "{} V.34 ready: {} (control {} bps)",
-                        self.tag(),
+                    tlog!(self, info, "V.34 ready: {} (control {} bps)",
                         frames::modulation_name(modulation),
                         control_rate
                     );
@@ -662,9 +673,10 @@ impl Session {
 
     fn s_on_dis(&mut self, now: u64, f: &Frame) {
         let dis = Dis::from_fif(&f.fif);
-        info!("{} << DIS {}", self.tag(), dis);
+        tlog!(self, info, "<< DIS {}", dis);
+        self.note(Notification::RemoteDis(dis.clone()));
         if !dis.ready_to_receive {
-            warn!("{} remote is not ready to receive", self.tag());
+            tlog!(self, warn, "remote is not ready to receive");
             self.disconnect(now, Some(FaxError::Incompatible));
             return;
         }
@@ -741,7 +753,7 @@ impl Session {
         let dcs = self.s.dcs.clone().expect("dcs");
         let tsi = self.frame(Fcf::Tsi, false, frames::encode_id(&self.cfg.local_id));
         let dcs_frame = self.frame(Fcf::Dcs, true, dcs.to_fif());
-        info!("{} >> DCS {} (try {})", self.tag(), dcs, self.s.tries);
+        tlog!(self, info, ">> DCS {} (try {})", dcs, self.s.tries);
         if self.v34_mode {
             // ITU-T T.30 Annex F §F.3.2.1: no TCF in V.34; receiver responds directly with CFR.
             let ctrl = self.ctrl_cmd(vec![tsi, dcs_frame]);
@@ -778,7 +790,7 @@ impl Session {
         if let Some(d) = self.s.dcs.as_mut() {
             d.modulation = m;
         }
-        info!("{} falling back to {}", self.tag(), frames::modulation_name(m));
+        tlog!(self, info, "falling back to {}", frames::modulation_name(m));
         self.note(Notification::Fallback { to: m });
         true
     }
@@ -869,9 +881,7 @@ impl Session {
         };
         let post_frame = self.simple(fcf);
         self.s.last_hdlc = vec![post_frame.clone()];
-        info!(
-            "{} >> page {} ({} octets, {})",
-            self.tag(),
+        tlog!(self, info, ">> page {} ({} octets, {})",
             self.s.page,
             data.len(),
             frames::modulation_name(dcs.modulation)
@@ -890,7 +900,7 @@ impl Session {
 
     fn s_page_confirmed(&mut self, now: u64, retrain: bool) {
         let page = self.s.page;
-        info!("{} page {} confirmed{}", self.tag(), page, if retrain { " (retrain)" } else { "" });
+        tlog!(self, info, "page {} confirmed{}", page, if retrain { " (retrain)" } else { "" });
         self.s.confirmed += 1;
         self.s.rtn = 0;
         self.s.t5 = None;
@@ -909,7 +919,7 @@ impl Session {
 
     fn s_on_rtn(&mut self, now: u64) {
         self.s.rtn += 1;
-        warn!("{} page {} rejected (RTN #{})", self.tag(), self.s.page, self.s.rtn);
+        tlog!(self, warn, "page {} rejected (RTN #{})", self.s.page, self.s.rtn);
         if self.s.rtn > 1 {
             self.disconnect(now, Some(FaxError::PageRejected));
             return;
@@ -948,9 +958,7 @@ impl Session {
         let pps_frame = self.frame(Fcf::Pps, true, pps.to_fif(self.x));
         self.s.last_hdlc = vec![pps_frame.clone()];
         self.s.tries = 1;
-        info!(
-            "{} >> ECM page {} block {}: {} of {} frames, {}",
-            self.tag(),
+        tlog!(self, info, ">> ECM page {} block {}: {} of {} frames, {}",
             self.s.page,
             self.s.block,
             nums.len(),
@@ -993,9 +1001,7 @@ impl Session {
         }
         self.s.ppr += 1;
         self.s.t5 = None;
-        warn!(
-            "{} PPR #{} for block {}: {} frames to resend",
-            self.tag(),
+        tlog!(self, warn, "PPR #{} for block {}: {} frames to resend",
             self.s.ppr,
             self.s.block,
             missing.len()
@@ -1124,7 +1130,7 @@ impl Session {
 
     fn r_respond_simple(&mut self, fcf: Fcf, then: St) {
         let f = self.simple(fcf);
-        info!("{} >> {}", self.tag(), fcf.name());
+        tlog!(self, info, ">> {}", fcf.name());
         self.r_respond(vec![f], then);
     }
 
@@ -1189,7 +1195,7 @@ impl Session {
                 self.r.fast_carrier = false;
                 match self.state {
                     St::WaitTcf if self.r.tcf_failed => {
-                        info!("{} TCF training failed", self.tag());
+                        tlog!(self, info, "TCF training failed");
                         self.r_respond_simple(Fcf::Ftt, St::WaitCmd);
                     }
                     St::RxPage => self.deadline = Some(now + T2_MS),
@@ -1204,7 +1210,7 @@ impl Session {
                     && !self.r.fast_carrier
                     && matches!(self.state, St::WaitDcs | St::WaitCmd | St::RxPage | St::WaitDcn)
                 {
-                    info!("{} >> CRP (corrupted command)", self.tag());
+                    tlog!(self, info, ">> CRP (corrupted command)");
                     let crp = self.simple(Fcf::Crp);
                     let then = self.state;
                     let ctrl = self.ctrl_cmd(vec![crp]);
@@ -1215,20 +1221,20 @@ impl Session {
                 if self.state == St::RWaitV8Cm {
                     self.tx_pending = 0;
                     if v34_hdx {
-                        info!("{} << V.8 CM (V.34 HDX), sending JM", self.tag());
+                        tlog!(self, info, "<< V.8 CM (V.34 HDX), sending JM");
                         self.tx_pending = 1;
                         self.cmds.push_back(Command::SendV8Menu { is_jm: true, v34_hdx: true });
                         self.state = St::RWaitV8Cj;
                         self.deadline = Some(now + 5_000);
                     } else {
-                        info!("{} << V.8 CM without V.34 HDX, falling back to V.21", self.tag());
+                        tlog!(self, info, "<< V.8 CM without V.34 HDX, falling back to V.21");
                         self.r_send_dis(true);
                     }
                 }
             }
             Event::V8CjReceived => {
                 if self.state == St::RWaitV8Cj {
-                    info!("{} << V.8 CJ, starting V.34 Phase 2", self.tag());
+                    tlog!(self, info, "<< V.8 CJ, starting V.34 Phase 2");
                     self.tx_pending = 1;
                     self.cmds.push_back(Command::StartV34 {
                         role: Role::Receiver,
@@ -1240,9 +1246,7 @@ impl Session {
             }
             Event::V34Ready { modulation, control_rate } => {
                 if self.state == St::WaitV34Ready {
-                    info!(
-                        "{} V.34 ready: {} (control {} bps)",
-                        self.tag(),
+                    tlog!(self, info, "V.34 ready: {} (control {} bps)",
                         frames::modulation_name(modulation),
                         control_rate
                     );
@@ -1332,7 +1336,7 @@ impl Session {
         let mut dcs = match Dcs::from_fif(&f.fif) {
             Ok(d) => d,
             Err(e) => {
-                warn!("{} invalid DCS: {}", self.tag(), e);
+                tlog!(self, warn, "invalid DCS: {}", e);
                 return;
             }
         };
@@ -1343,9 +1347,9 @@ impl Session {
             dcs.modulation = self.v34_mod.unwrap_or(Modulation::V34_14400);
             dcs.ecm = true;
         }
-        info!("{} << DCS {}", self.tag(), dcs);
+        tlog!(self, info, "<< DCS {}", dcs);
         if dcs.compression == Compression::MMR && !dcs.ecm {
-            warn!("{} DCS requests MMR without ECM", self.tag());
+            tlog!(self, warn, "DCS requests MMR without ECM");
             self.disconnect(now, Some(FaxError::Incompatible));
             return;
         }
@@ -1371,9 +1375,7 @@ impl Session {
         let m = self.r.dcs.as_ref().map(|d| d.modulation).unwrap_or(Modulation::V27ter2400);
         let need = m.bit_rate() as usize / 8 * TCF_MIN_ZERO_TENTHS / 10;
         let ok = !self.r.tcf_failed && zero_run >= need;
-        info!(
-            "{} TCF {}: {} octets, zero run {} (need {})",
-            self.tag(),
+        tlog!(self, info, "TCF {}: {} octets, zero run {} (need {})",
             if ok { "ok" } else { "bad" },
             total,
             zero_run,
@@ -1403,9 +1405,7 @@ impl Session {
 
     fn r_deliver(&mut self, image: Bitmap, bad_rows: u32) {
         let page = self.r.pages;
-        info!(
-            "{} page {} received: {}x{} {} bad rows",
-            self.tag(),
+        tlog!(self, info, "page {} received: {}x{} {} bad rows",
             page,
             image.width,
             image.height,
@@ -1449,13 +1449,13 @@ impl Session {
                     self.r_deliver(res.bitmap, bad);
                     Fcf::Rtp
                 } else {
-                    warn!("{} page quality bad: {}/{} rows", self.tag(), bad, rows);
+                    tlog!(self, warn, "page quality bad: {}/{} rows", bad, rows);
                     self.r.pending_bad = Some((res.bitmap, bad));
                     Fcf::Rtn
                 }
             }
             Err(e) => {
-                warn!("{} page could not be decoded: {}", self.tag(), e);
+                tlog!(self, warn, "page could not be decoded: {}", e);
                 Fcf::Rtn
             }
         };
@@ -1506,7 +1506,7 @@ impl Session {
         match self.r_decode(&data) {
             Ok(res) => self.r_deliver(res.bitmap, res.bad_rows),
             Err(e) => {
-                warn!("{} ECM page could not be decoded: {}", self.tag(), e);
+                tlog!(self, warn, "ECM page could not be decoded: {}", e);
                 self.r.decode_failed = true;
                 self.r.page_started = false;
             }
@@ -1534,14 +1534,14 @@ impl Session {
             };
             self.r_respond_simple(Fcf::Mcf, then);
         } else {
-            info!("{} >> PPR ({} of {} frames missing)", self.tag(), missing.len(), pps.frames);
+            tlog!(self, info, ">> PPR ({} of {} frames missing)", missing.len(), pps.frames);
             let ppr = self.frame(Fcf::Ppr, true, frames::ppr_fif(missing));
             self.r_respond(vec![ppr], St::RxPage);
         }
     }
 
     fn r_on_eor(&mut self, post: PostCmd) {
-        warn!("{} << EOR-{}: accepting block with errors", self.tag(), post.name());
+        tlog!(self, warn, "<< EOR-{}: accepting block with errors", post.name());
         let frames = self.r.last_pps_frames.max(1);
         self.r_accept_block(frames, true);
         self.r.training = Training::Short;
@@ -1558,7 +1558,7 @@ impl Session {
         match self.state {
             St::RWaitV8Cm => self.fail_now(FaxError::NoRemoteFax),
             St::RWaitV8Cj => {
-                info!("{} no V.8 CJ received, falling back to V.21 DIS", self.tag());
+                tlog!(self, info, "no V.8 CJ received, falling back to V.21 DIS");
                 self.tx_pending = 0;
                 self.r_send_dis(true);
             }
@@ -1576,7 +1576,7 @@ impl Session {
                 }
             }
             St::WaitTcf => {
-                info!("{} no TCF received", self.tag());
+                tlog!(self, info, "no TCF received");
                 self.r_respond_simple(Fcf::Ftt, St::WaitCmd);
             }
             St::RxPage | St::WaitCmd => {
@@ -1596,7 +1596,7 @@ impl Session {
     fn s_timeout(&mut self, now: u64) {
         match self.state {
             St::SWaitV8Jm => {
-                info!("{} no V.8 JM received, falling back to V.21", self.tag());
+                tlog!(self, info, "no V.8 JM received, falling back to V.21");
                 self.tx_pending = 0;
                 self.listen(RxMode::Hdlc);
                 self.enter(now, St::WaitDis);
@@ -1700,7 +1700,7 @@ impl SessionApi for Session {
         }
         self.started = true;
         self.t1_deadline = now_ms + self.cfg.t1_ms;
-        info!("{} start ({:?}, id \"{}\")", self.tag(), self.cfg.role, self.cfg.local_id);
+        tlog!(self, info, "start ({:?}, id \"{}\")", self.cfg.role, self.cfg.local_id);
         match self.cfg.role {
             Role::Sender => self.s_start(now_ms),
             Role::Receiver => self.r_start(now_ms),
@@ -1730,7 +1730,7 @@ impl SessionApi for Session {
             return;
         }
         if let Event::V34RateChanged { modulation } = ev {
-            info!("{} V.34 rate changed to {}", self.tag(), frames::modulation_name(modulation));
+            tlog!(self, info, "V.34 rate changed to {}", frames::modulation_name(modulation));
             self.v34_mod = Some(modulation);
             if let Some(d) = self.s.dcs.as_mut() {
                 d.modulation = modulation;
@@ -1774,7 +1774,7 @@ impl SessionApi for Session {
         self.deadline = None;
         if self.state == St::Tx {
             if self.after_tx == St::Done {
-                warn!("{} no TxDone for DCN; finishing", self.tag());
+                tlog!(self, warn, "no TxDone for DCN; finishing");
                 self.finish();
             }
             return;
@@ -1804,7 +1804,7 @@ impl SessionApi for Session {
         if self.state == St::Tx && self.after_tx == St::Done {
             return; // already disconnecting
         }
-        info!("{} cancelled", self.tag());
+        tlog!(self, info, "cancelled");
         self.error = Some(FaxError::Cancelled);
         let contact = match self.cfg.role {
             Role::Sender => self.s.dcs.is_some(),

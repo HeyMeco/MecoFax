@@ -206,6 +206,7 @@ pub struct Draft {
 // ---------------------------------------------------------------- jobs
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
 pub struct AttemptInfo {
     pub remote_id: Option<String>,
     pub bit_rate: Option<u32>,
@@ -213,6 +214,31 @@ pub struct AttemptInfo {
     pub compression: Option<String>,
     pub resolution: Option<String>,
     pub transport: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modulation: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codec: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub t38: Option<mecofax_engine::T38Info>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_caps: Option<mecofax_engine::RemoteCaps>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub v34: Option<mecofax_engine::V34Status>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fallbacks: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pages: Vec<mecofax_engine::PageDetail>,
+    /// Protocol log. Stored, but only returned where one fax is read (`GET /faxes/{id}`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub log: Vec<mecofax_engine::LogLine>,
+}
+
+impl AttemptInfo {
+    /// Without the bulky per-call parts (protocol log, per-page details): for lists,
+    /// the journal and live progress.
+    pub fn summary(&self) -> AttemptInfo {
+        AttemptInfo { log: Vec::new(), pages: Vec::new(), ..self.clone() }
+    }
 }
 
 impl From<&mecofax_engine::SessionInfo> for AttemptInfo {
@@ -227,6 +253,14 @@ impl From<&mecofax_engine::SessionInfo> for AttemptInfo {
                 mecofax_engine::Transport::G711 => "g711".to_string(),
                 mecofax_engine::Transport::T38 => "t38".to_string(),
             }),
+            modulation: i.modulation.clone(),
+            codec: i.codec.clone(),
+            t38: i.t38.clone(),
+            remote_caps: i.remote_caps.clone(),
+            v34: i.v34,
+            fallbacks: i.fallbacks.clone(),
+            pages: i.pages.clone(),
+            log: i.log.clone(),
         }
     }
 }
@@ -281,7 +315,7 @@ impl Progress {
             phase: name.into(),
             page,
             total_pages: total,
-            info: info.into(),
+            info: AttemptInfo::from(info).summary(),
         }
     }
 }

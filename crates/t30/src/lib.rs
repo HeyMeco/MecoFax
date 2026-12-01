@@ -303,6 +303,10 @@ pub enum Notification {
     PageReceived { page: u32, image: Bitmap, bad_rows: u32 },
     /// Training failed; falling back to slower speed.
     Fallback { to: Modulation },
+    /// Sending: the receiver's capabilities (DIS), each time one is received.
+    RemoteDis(frames::Dis),
+    /// A protocol log line (also written to `tracing`), for a per-call protocol log.
+    Log { warn: bool, text: String },
 }
 
 #[derive(Debug, Clone, PartialEq)]

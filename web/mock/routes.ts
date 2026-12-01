@@ -912,7 +912,9 @@ route('GET', '/faxes', (c) => {
       }
       return true;
     })
-    .sort((a, b) => b.received_at.localeCompare(a.received_at));
+    .sort((a, b) => b.received_at.localeCompare(a.received_at))
+    // Like the server: the protocol log and per-page details only come with GET /faxes/:id.
+    .map((f) => ({ ...f, info: { ...f.info, log: undefined, pages: undefined } }));
   return { ...paginate(items, c.q), unread_count: counts().unread };
 });
 route('GET', '/faxes/:id', (c) => {

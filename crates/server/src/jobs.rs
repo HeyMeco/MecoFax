@@ -79,6 +79,10 @@ pub fn job_api(st: &AppState, job: &Job) -> Value {
     } else {
         j.progress = None;
     }
+    // Attempts keep their protocol log in the DB; lists and live updates go without it.
+    for a in &mut j.attempts {
+        a.info = a.info.summary();
+    }
     j.to_api()
 }
 
@@ -532,7 +536,7 @@ async fn finish(
             "failed".into()
         },
         detail: Some(res.to_string()),
-        info: (&result.info).into(),
+        info: AttemptInfo::from(&result.info).summary(),
         job_id: Some(job.id.clone()),
         fax_id: None,
     })
@@ -654,7 +658,7 @@ pub async fn handle_event(st: &AppState, ev: EngineEvent) {
                             "fax machine answered ({})",
                             info.remote_id.clone().unwrap_or_default()
                         ),
-                        json!(AttemptInfo::from(&info)),
+                        json!(AttemptInfo::from(&info).summary()),
                     ));
                     st.backend().cancel(&job_id);
                 }
@@ -681,7 +685,7 @@ pub async fn handle_event(st: &AppState, ev: EngineEvent) {
                     let _ = tx.send((
                         result.success,
                         msg.trim_matches('"').to_string(),
-                        json!(AttemptInfo::from(&result.info)),
+                        json!(AttemptInfo::from(&result.info).summary()),
                     ));
                 }
                 return;

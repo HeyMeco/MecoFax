@@ -57,6 +57,7 @@ fn page(seed: u32) -> Bitmap {
     b
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fax(
     base: u16,
     a_t38: T38Mode,
@@ -65,6 +66,8 @@ async fn fax(
     b_speed: MaxSpeed,
     expect: Transport,
     expect_rate: u32,
+    // Super G3 result on the sending and the receiving side.
+    expect_v34: (V34Status, V34Status),
 ) {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -125,32 +128,48 @@ async fn fax(
     assert_eq!(received.pages[1], pages[1]);
     assert_eq!(received.info.bit_rate, Some(expect_rate));
     assert_eq!(received.info.remote_id.as_deref(), Some("+49 30 111"));
+
+    // Detailed transmission info.
+    assert_eq!((result.info.v34, received.info.v34), (Some(expect_v34.0), Some(expect_v34.1)));
+    for info in [&result.info, &received.info] {
+        assert!(info.modulation.as_deref().is_some_and(|m| m.ends_with(&expect_rate.to_string())), "{:?}", info.modulation);
+        assert_eq!(info.codec.as_deref(), Some("PCMA"));
+        assert_eq!(info.t38.is_some(), expect == Transport::T38);
+        assert!(info.log.iter().any(|l| l.text.starts_with("negotiated ")), "{:#?}", info.log);
+        assert!(info.log.windows(2).all(|w| w[0].t_ms <= w[1].t_ms), "log in time order");
+    }
+    let caps = result.info.remote_caps.as_ref().expect("receiver capabilities from DIS");
+    assert!(caps.ecm && caps.modulations.contains(&"V.17".to_string()), "{caps:?}");
+    assert_eq!(
+        received.info.pages.iter().map(|p| (p.number, p.bad_rows)).collect::<Vec<_>>(),
+        vec![(1, 0), (2, 0)]
+    );
     ea.shutdown().await;
     eb.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn g711_fax_between_two_engines() {
-    fax(26060, T38Mode::Off, T38Mode::Off, MaxSpeed::V17_14400, MaxSpeed::V17_14400, Transport::G711, 14400).await;
+    fax(26060, T38Mode::Off, T38Mode::Off, MaxSpeed::V17_14400, MaxSpeed::V17_14400, Transport::G711, 14400, (V34Status::Disabled, V34Status::Disabled)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn t38_fax_between_two_engines() {
     // The receiving side initiates the T.38 re-INVITE right after answering.
-    fax(27060, T38Mode::Accept, T38Mode::Initiate, MaxSpeed::V17_14400, MaxSpeed::V17_14400, Transport::T38, 14400).await;
+    fax(27060, T38Mode::Accept, T38Mode::Initiate, MaxSpeed::V17_14400, MaxSpeed::V17_14400, Transport::T38, 14400, (V34Status::Disabled, V34Status::Disabled)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn g711_v34_33600_fax_between_two_engines() {
-    fax(28060, T38Mode::Off, T38Mode::Off, MaxSpeed::V34_33600, MaxSpeed::V34_33600, Transport::G711, 33600).await;
+    fax(28060, T38Mode::Off, T38Mode::Off, MaxSpeed::V34_33600, MaxSpeed::V34_33600, Transport::G711, 33600, (V34Status::Used, V34Status::Used)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn t38_v3_v34_33600_fax_between_two_engines() {
-    fax(29060, T38Mode::Accept, T38Mode::Initiate, MaxSpeed::V34_33600, MaxSpeed::V34_33600, Transport::T38, 33600).await;
+    fax(29060, T38Mode::Accept, T38Mode::Initiate, MaxSpeed::V34_33600, MaxSpeed::V34_33600, Transport::T38, 33600, (V34Status::Used, V34Status::Used)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn t38_v34_falls_back_to_v17_peer() {
-    fax(30060, T38Mode::Accept, T38Mode::Initiate, MaxSpeed::V34_33600, MaxSpeed::V17_14400, Transport::T38, 14400).await;
+    fax(30060, T38Mode::Accept, T38Mode::Initiate, MaxSpeed::V34_33600, MaxSpeed::V17_14400, Transport::T38, 14400, (V34Status::T38Version, V34Status::Disabled)).await;
 }

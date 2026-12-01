@@ -726,6 +726,12 @@ impl fmt::Display for Dis {
         .map(|e| e.1)
         .collect();
         write!(f, "[{}]", if speeds.is_empty() { "V.27ter fallback".into() } else { speeds.join(",") })?;
+        if self.v8 {
+            write!(f, " V.8")?;
+        }
+        if self.t38 {
+            write!(f, " T.38")?;
+        }
         if self.ecm {
             write!(f, " ECM")?;
         }

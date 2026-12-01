@@ -4,14 +4,15 @@
   import { app } from '../../lib/stores/app.svelte';
   import { toast } from '../../lib/stores/toast.svelte';
   import { navigate } from '../../lib/router.svelte';
-  import { t, fmtDateTime, fmtDuration, fmtBitrate } from '../../lib/i18n/index.svelte';
-  import { callerDisplay, errorText, failureText, transportLabel } from '../../lib/domain';
+  import { t, fmtDateTime, fmtDuration } from '../../lib/i18n/index.svelte';
+  import { callerDisplay, errorText, failureText } from '../../lib/domain';
   import { formatNumber } from '../../lib/util/phone';
   import PageViewer from '../../lib/ui/PageViewer.svelte';
   import Menu from '../../lib/ui/Menu.svelte';
   import Modal from '../../lib/ui/Modal.svelte';
   import StatusBadge from '../../lib/ui/StatusBadge.svelte';
   import ContactDialog from '../phonebook/ContactDialog.svelte';
+  import TransmissionDetails from './TransmissionDetails.svelte';
   import {
     ArrowLeft,
     Reply,
@@ -133,10 +134,6 @@
   }
 
   const numberInfo = $derived(fax ? app.numbers.find((n) => n.id === fax!.number_id) : undefined);
-  function tRes(r: string): string {
-    if (r === 'standard' || r === 'fine' || r === 'super_fine') return t(`res.${r}`);
-    return r;
-  }
   const failure = $derived(fax?.failure ? failureText(fax.failure.code, fax.failure.message) : null);
 </script>
 
@@ -236,18 +233,7 @@
           </section>
           <section>
             <h3>{t('viewer.transmission')}</h3>
-            <dl>
-              <dt>{t('viewer.speed')}</dt>
-              <dd>{fmtBitrate(fax.info.bit_rate)}</dd>
-              <dt>ECM</dt>
-              <dd>{fax.info.ecm == null ? '—' : fax.info.ecm ? t('common.on') : t('common.off')}</dd>
-              <dt>{t('viewer.resolution')}</dt>
-              <dd>{fax.info.resolution ? tRes(fax.info.resolution) : '—'}</dd>
-              <dt>{t('viewer.compression')}</dt>
-              <dd>{fax.info.compression ?? '—'}</dd>
-              <dt>{t('viewer.transport')}</dt>
-              <dd>{transportLabel(fax.info.transport)}</dd>
-            </dl>
+            <TransmissionDetails info={fax.info} />
           </section>
           <section>
             <h3><label for="fv-label">{t('viewer.label')}</label></h3>

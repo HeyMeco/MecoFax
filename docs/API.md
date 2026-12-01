@@ -215,8 +215,26 @@ Job = {
 Attempt = {"number": 1, "started_at", "ended_at"|null, "result": "success"|"busy"|"no_answer"|"rejected"
            |"not_registered"|"network"|"fax_error"|"hung_up"|"cancelled"|null,
            "detail": {"sip_code"?, "fax_error"?: string_code, "message"?},
-           "info": {"remote_id", "bit_rate", "ecm", "compression", "resolution", "transport": "g711"|"t38"},
+           "info": TransmissionInfo,
            "pages_sent": n, "duration_secs": n}
+TransmissionInfo = {
+  "remote_id", "bit_rate", "ecm", "compression", "resolution", "transport": "g711"|"t38",
+  // The fields below are omitted when unknown (e.g. older records):
+  "modulation"?: "V.17 14400"|"V.34 33600"|...,
+  "codec"?: "PCMA"|"PCMU",
+  "t38"?: {"version": n, "max_bit_rate": n, "rate_management": "transferredTCF"|"localTCF",
+           "error_correction": "none"|"redundancy"|"fec", "remote_initiated": bool},
+  "remote_caps"?: {"modulations": ["V.17","V.29","V.27ter"], "v8": bool, "ecm": bool,
+                   "compressions": ["MR","MMR"], "resolutions": ["fine","superfine","300dpi","ultrafine"],
+                   "text": "decoded DIS"},        // sending: the receiver's DIS
+  "v34"?: "used"|"disabled"|"ecm_off"|"t38_version"|"answer_tone_off"|"remote_no_v8"|"no_ansam"
+          |"no_cm"|"remote_no_v34"|"v8_failed"|"training_failed",   // Super G3, or why not
+  "fallbacks"?: ["V.17 12000", ...],    // slower modulations after failed training / V.34 step-downs
+  "pages"?: [{"number": 1, "width", "height", "bad_rows"}],          // receiving
+  "log"?: [{"t_ms": n, "warn"?: true, "text": "<< DCS V.17 14400 ..."}]  // protocol log
+}
+// "pages" and "log" are only returned by GET /faxes/{id}; lists, jobs, the journal and live
+// progress carry the rest.
 Progress = {"phase": "dialing"|"ringing"|"connected"|"negotiating"|"transferring"|"finishing",
             "page": n?, "total_pages": n?, "info": {...}}
 ```
@@ -248,7 +266,7 @@ Fax = {
   "id", "received_at", "account_id", "number_id": id|null, "called_number",
   "caller_number", "caller_name": string|null, "contact": {"id","name","company"}|null,
   "remote_id": string|null, "pages": n, "status": "ok" | "partial" | "failed",
-  "failure": {"code","message"}|null, "info": {...as Attempt.info},
+  "failure": {"code","message"}|null, "info": TransmissionInfo,
   "duration_secs", "read": bool, "archived": bool, "starred": bool, "label": string|null,
   "note": "", "forwarding": [{"rule_id","rule_name","status":"ok"|"failed"|"pending","message"?,"at"}]
 }

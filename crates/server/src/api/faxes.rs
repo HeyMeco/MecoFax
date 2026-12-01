@@ -72,7 +72,14 @@ pub async fn list(State(st): State<AppState>, _a: Auth, q: Q) -> ApiResult<Json<
             p,
         )
         .await?;
-    let items: Vec<Value> = rows.iter().filter_map(|r| r.json(0).ok()).collect();
+    let mut items: Vec<Value> = rows.iter().filter_map(|r| r.json(0).ok()).collect();
+    // The protocol log and per-page details are only returned by `GET /faxes/{id}`.
+    for it in &mut items {
+        if let Some(info) = it.get_mut("info").and_then(Value::as_object_mut) {
+            info.remove("log");
+            info.remove("pages");
+        }
+    }
     let unread = st
         .db
         .query_int_dyn(

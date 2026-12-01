@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use mecofax_sip::{Call, CallError, CallEvent, DialRequest, IncomingCall, SipService, T38Mode};
 use mecofax_t30::audio::AudioFrontEnd;
+use mecofax_t30::frames::{Dis, modulation_name};
 use mecofax_t30::{
     Command, Config, Event, Notification, Outcome, PageList, Role, Session, SessionApi, Tone,
 };
@@ -407,10 +408,18 @@ enum FrontEnd {
     T38(Box<T38FrontEnd>),
 }
 
-fn update_info(info: &mut SessionInfo, n: &Notification) {
+fn update_info(info: &mut SessionInfo, n: &Notification, t_ms: u64) {
     match n {
         Notification::RemoteId(id) => info.remote_id = Some(id.trim().to_string()),
         Notification::Negotiated(neg) => {
+            let name = modulation_name(neg.modulation).to_string();
+            // A later, different modulation (e.g. a V.34 rate step-down) is a fallback.
+            if info.modulation.as_ref().is_some_and(|m| *m != name)
+                && info.fallbacks.last() != Some(&name)
+            {
+                info.fallbacks.push(name.clone());
+            }
+            info.modulation = Some(name);
             info.bit_rate = Some(neg.modulation.bit_rate());
             info.ecm = Some(neg.ecm);
             info.compression = Some(
@@ -431,14 +440,180 @@ fn update_info(info: &mut SessionInfo, n: &Notification) {
                 .into(),
             );
         }
-        Notification::Fallback { to } => info.bit_rate = Some(to.bit_rate()),
-        _ => {}
+        Notification::Fallback { to } => {
+            let name = modulation_name(*to).to_string();
+            if info.fallbacks.last() != Some(&name) {
+                info.fallbacks.push(name.clone());
+            }
+            info.modulation = Some(name);
+            info.bit_rate = Some(to.bit_rate());
+        }
+        Notification::RemoteDis(dis) => info.remote_caps = Some(remote_caps(dis)),
+        Notification::PageReceived { page, image, bad_rows } => {
+            let detail = PageDetail { number: page + 1, width: image.width, height: image.height, bad_rows: *bad_rows };
+            match info.pages.iter_mut().find(|p| p.number == detail.number) {
+                Some(p) => *p = detail,
+                None => info.pages.push(detail),
+            }
+        }
+        Notification::Log { warn, text } => push_log(info, t_ms, *warn, text.clone()),
+        Notification::PageStarted { .. } | Notification::PageDone { .. } => {}
+    }
+}
+
+/// Upper bound for the per-call protocol log (a normal call has well under 200 lines).
+const MAX_LOG_LINES: usize = 1000;
+
+fn push_log(info: &mut SessionInfo, t_ms: u64, warn: bool, text: String) {
+    if info.log.len() < MAX_LOG_LINES {
+        info.log.push(LogLine { t_ms, warn, text });
+    } else if info.log.len() == MAX_LOG_LINES {
+        info.log.push(LogLine { t_ms, warn: true, text: "log truncated".into() });
+    }
+}
+
+fn remote_caps(dis: &Dis) -> RemoteCaps {
+    let pick = |items: &[(bool, &str)]| items.iter().filter(|i| i.0).map(|i| i.1.to_string()).collect();
+    RemoteCaps {
+        modulations: pick(&[(dis.v17, "V.17"), (dis.v29, "V.29"), (dis.v27ter, "V.27ter")]),
+        v8: dis.v8,
+        ecm: dis.ecm,
+        compressions: pick(&[(dis.mr, "MR"), (dis.mmr && dis.ecm, "MMR")]),
+        resolutions: pick(&[(dis.fine, "fine"), (dis.superfine, "superfine"), (dis.r300, "300dpi"), (dis.r16, "ultrafine")]),
+        text: dis.to_string(),
+    }
+}
+
+fn t38_info(p: &mecofax_t38::T38Params, remote_initiated: bool) -> T38Info {
+    T38Info {
+        version: p.version,
+        max_bit_rate: p.max_bit_rate,
+        rate_management: match p.rate_management {
+            mecofax_t38::RateManagement::TransferredTcf => "transferredTCF",
+            mecofax_t38::RateManagement::LocalTcf => "localTCF",
+        }
+        .into(),
+        error_correction: match p.error_correction {
+            mecofax_t38::ErrorCorrection::None => "none",
+            mecofax_t38::ErrorCorrection::Redundancy(_) => "redundancy",
+            mecofax_t38::ErrorCorrection::Fec { .. } => "fec",
+        }
+        .into(),
+        remote_initiated,
+    }
+}
+
+fn t38_log_text(p: &mecofax_t38::T38Params) -> String {
+    format!("T.38 version {}, max {} bit/s", p.version, p.max_bit_rate)
+}
+
+/// Follows V.8 / V.34 startup through the commands and front-end events of a call, to
+/// explain afterwards why Super G3 was (not) used.
+#[derive(Default)]
+struct V8Track {
+    ansam_sent: bool,
+    ansam_heard: bool,
+    ced_heard: bool,
+    menu_sent: bool,
+    /// V.34 HDX offered in the remote's CM/JM.
+    menu_v34: Option<bool>,
+    v34_ready: bool,
+    v34_failed: bool,
+}
+
+impl V8Track {
+    fn on_command(&mut self, cmd: &Command, info: &mut SessionInfo, t_ms: u64) {
+        match cmd {
+            Command::SendTone(Tone::Ansam) => {
+                self.ansam_sent = true;
+                push_log(info, t_ms, false, ">> ANSam (V.8 answer tone)".into());
+            }
+            Command::SendTone(Tone::Ced) => push_log(info, t_ms, false, ">> CED (answer tone)".into()),
+            Command::SendV8Menu { is_jm, v34_hdx } => {
+                self.menu_sent = true;
+                let what = if *is_jm { "JM" } else { "CM" };
+                push_log(info, t_ms, false, format!(">> V.8 {what}{}", if *v34_hdx { " (V.34 HDX)" } else { "" }));
+            }
+            Command::StartV34 { max_bit_rate, .. } => {
+                push_log(info, t_ms, false, format!("V.34 startup, up to {max_bit_rate} bit/s"))
+            }
+            _ => {}
+        }
+    }
+
+    fn on_event(&mut self, ev: &Event, info: &mut SessionInfo, t_ms: u64) {
+        match ev {
+            Event::ToneDetected(Tone::Ansam) if !self.ansam_heard => {
+                self.ansam_heard = true;
+                push_log(info, t_ms, false, "ANSam detected (V.8 answer tone)".into());
+            }
+            Event::ToneDetected(Tone::Ced) if !self.ced_heard => {
+                self.ced_heard = true;
+                push_log(info, t_ms, false, "CED detected (2100 Hz answer tone)".into());
+            }
+            Event::V8MenuReceived { v34_hdx, .. } => self.menu_v34 = Some(*v34_hdx),
+            Event::V34Ready { modulation, control_rate } => {
+                self.v34_ready = true;
+                push_log(
+                    info,
+                    t_ms,
+                    false,
+                    format!("V.34 ready: {}, control channel {control_rate} bit/s", modulation_name(*modulation)),
+                );
+            }
+            Event::V34Failed => {
+                self.v34_failed = true;
+                push_log(info, t_ms, true, "V.34 startup failed".into());
+            }
+            _ => {}
+        }
+    }
+
+    fn status(&self, base: &Config, info: &SessionInfo) -> V34Status {
+        if self.v34_ready || info.modulation.as_deref().is_some_and(|m| m.starts_with("V.34")) {
+            V34Status::Used
+        } else if !base.max_speed.allows_v34() {
+            V34Status::Disabled
+        } else if !base.ecm {
+            V34Status::EcmOff
+        } else if info.transport == Some(Transport::T38) && info.t38.as_ref().is_some_and(|t| t.version < 3) {
+            V34Status::T38Version
+        } else if self.v34_failed {
+            V34Status::TrainingFailed
+        } else if self.menu_v34 == Some(false) {
+            V34Status::RemoteNoV34
+        } else if self.menu_sent || self.menu_v34.is_some() {
+            V34Status::V8Failed
+        } else if base.role == Role::Receiver {
+            if self.ansam_sent { V34Status::NoCm } else { V34Status::AnswerToneOff }
+        } else if info.remote_caps.as_ref().is_some_and(|c| !c.v8) {
+            V34Status::RemoteNoV8
+        } else if self.ansam_heard {
+            V34Status::V8Failed
+        } else {
+            V34Status::NoAnsam
+        }
+    }
+}
+
+fn v34_status_text(s: V34Status) -> &'static str {
+    match s {
+        V34Status::Used => "used",
+        V34Status::Disabled => "disabled by the maximum speed setting",
+        V34Status::EcmOff => "ECM is off",
+        V34Status::T38Version => "T.38 below version 3 (max V.17 14400)",
+        V34Status::AnswerToneOff => "answer tone is off, no ANSam sent",
+        V34Status::RemoteNoV8 => "receiver's DIS has no V.8 capability",
+        V34Status::NoAnsam => "receiver sent no ANSam",
+        V34Status::NoCm => "caller did not answer ANSam with a V.8 CM",
+        V34Status::RemoteNoV34 => "remote V.8 menu does not offer V.34",
+        V34Status::V8Failed => "V.8 negotiation did not complete",
+        V34Status::TrainingFailed => "V.34 training failed",
     }
 }
 
 /// Run one T.30 session on an established call until it finishes, the call ends or the
-/// token is cancelled. Handles switching from G.711 to T.38 at any time (the session is
-/// restarted on the new transport, as the remote will repeat its signals).
+/// token is cancelled, and record in `info` whether Super G3 (V.34) was used.
 pub(crate) async fn run_session(
     call: &mut Call,
     cfg: Config,
@@ -446,9 +621,35 @@ pub(crate) async fn run_session(
     t38_mode: T38Mode,
     cancel: &CancellationToken,
     info: &mut SessionInfo,
+    notify: impl FnMut(Notification, &SessionInfo),
+) -> SessionEnd {
+    let base = cfg.clone();
+    let mut track = V8Track::default();
+    let epoch = Instant::now();
+    let end = run_session_inner(call, cfg, pages, t38_mode, cancel, info, &mut track, epoch, notify).await;
+    let status = track.status(&base, info);
+    info.v34 = Some(status);
+    if status != V34Status::Used {
+        let t = epoch.elapsed().as_millis() as u64;
+        push_log(info, t, false, format!("Super G3 (V.34) not used: {}", v34_status_text(status)));
+    }
+    end
+}
+
+/// Handles switching from G.711 to T.38 at any time (the session is restarted on the new
+/// transport, as the remote will repeat its signals).
+#[allow(clippy::too_many_arguments)]
+async fn run_session_inner(
+    call: &mut Call,
+    cfg: Config,
+    pages: Option<&Vec<Bitmap>>,
+    t38_mode: T38Mode,
+    cancel: &CancellationToken,
+    info: &mut SessionInfo,
+    track: &mut V8Track,
+    epoch: Instant,
     mut notify: impl FnMut(Notification, &SessionInfo),
 ) -> SessionEnd {
-    let epoch = Instant::now();
     let now_ms = || epoch.elapsed().as_millis() as u64;
     let make_session = |cfg: Config| {
         Session::new(
@@ -465,11 +666,22 @@ pub(crate) async fn run_session(
         make_session(c)
     };
 
+    if let Some(a) = call.audio() {
+        let codec = match a.codec() {
+            mecofax_sip::Codec::Pcma => "PCMA",
+            mecofax_sip::Codec::Pcmu => "PCMU",
+        };
+        info.codec = Some(codec.into());
+    }
     let mut fe = if let Some(ch) = call.t38() {
         info.transport = Some(Transport::T38);
+        info.t38 = Some(t38_info(&ch.params, true));
+        push_log(info, now_ms(), false, format!("call is on {}", t38_log_text(&ch.params)));
         FrontEnd::T38(Box::new(T38FrontEnd::new(ch.params.clone())))
     } else {
         info.transport = Some(Transport::G711);
+        let codec = info.codec.clone().unwrap_or_default();
+        push_log(info, now_ms(), false, format!("call is on G.711 {codec}"));
         FrontEnd::Audio(Box::new(AudioFrontEnd::new()))
     };
 
@@ -479,8 +691,13 @@ pub(crate) async fn run_session(
         // As the answering side we initiate right away (like a T.38 gateway would on CED).
         want_t38 = false;
         if try_switch_t38(call, t38_offer_rate(&cfg)).await {
-            fe = FrontEnd::T38(Box::new(T38FrontEnd::new(call.t38().unwrap().params.clone())));
+            let params = call.t38().unwrap().params.clone();
+            push_log(info, now_ms(), false, format!("switched to {} (we asked)", t38_log_text(&params)));
+            info.t38 = Some(t38_info(&params, false));
+            fe = FrontEnd::T38(Box::new(T38FrontEnd::new(params)));
             info.transport = Some(Transport::T38);
+        } else {
+            push_log(info, now_ms(), false, "T.38 re-INVITE not accepted, staying on G.711".into());
         }
     }
 
@@ -504,6 +721,7 @@ pub(crate) async fn run_session(
         // Commands and notifications from the session.
         while let Some(cmd) = session.poll_command() {
             debug!(?cmd, "t30 command");
+            track.on_command(&cmd, info, now_ms());
             let finished = matches!(cmd, Command::Finished);
             match &mut fe {
                 FrontEnd::Audio(a) => a.execute(cmd),
@@ -517,7 +735,7 @@ pub(crate) async fn run_session(
             if matches!(n, Notification::PageDone { .. } | Notification::PageReceived { .. }) {
                 pages_done += 1;
             }
-            update_info(info, &n);
+            update_info(info, &n, now_ms());
             notify(n, info);
         }
         if let Some(o) = session.outcome() {
@@ -587,6 +805,8 @@ pub(crate) async fn run_session(
                 info!("remote switched the call to T.38; restarting T.30 session on T.38");
                 if let Some(ch) = call.t38() {
                     let params = ch.params.clone();
+                    push_log(info, now_ms(), false, format!("remote switched the call to {}", t38_log_text(&params)));
+                    info.t38 = Some(t38_info(&params, true));
                     fe = FrontEnd::T38(Box::new(T38FrontEnd::new(params.clone())));
                     info.transport = Some(Transport::T38);
                     want_t38 = false;
@@ -599,6 +819,7 @@ pub(crate) async fn run_session(
                 // Gateways (e.g. Asterisk) switch back to audio when their fax application
                 // finished: the document transfer is over, keep the T.38 result.
                 info!("remote switched back to audio after the transfer; finishing");
+                push_log(info, now_ms(), false, "remote switched back to G.711 after the transfer".into());
                 if let Some(o) = session.outcome() {
                     return SessionEnd::Done(o.clone());
                 }
@@ -606,6 +827,7 @@ pub(crate) async fn run_session(
             }
             Wake::Call(CallEvent::SwitchedToAudio) => {
                 info!("remote switched the call back to audio; restarting T.30 session on G.711");
+                push_log(info, now_ms(), true, "remote switched the call back to G.711".into());
                 fe = FrontEnd::Audio(Box::new(AudioFrontEnd::new()));
                 info.transport = Some(Transport::G711);
                 session = new_audio_session();
@@ -614,6 +836,7 @@ pub(crate) async fn run_session(
             }
             Wake::Call(CallEvent::Ended { reason }) => {
                 info!(%reason, "call ended during fax session");
+                push_log(info, now_ms(), !session.document_complete(), format!("call ended: {reason}"));
                 // A receiver that got everything and only misses the final DCN is fine.
                 if let Some(o) = session.outcome() {
                     return SessionEnd::Done(o.clone());
@@ -638,6 +861,7 @@ pub(crate) async fn run_session(
         }
 
         for ev in events {
+            track.on_event(&ev, info, now_ms());
             if want_t38
                 && cfg.role == Role::Sender
                 && matches!(
@@ -649,6 +873,8 @@ pub(crate) async fn run_session(
                 if try_switch_t38(call, t38_offer_rate(&cfg)).await {
                     info!("switched to T.38 (initiated by us); restarting T.30 session");
                     let params = call.t38().unwrap().params.clone();
+                    push_log(info, now_ms(), false, format!("switched to {} (we asked)", t38_log_text(&params)));
+                    info.t38 = Some(t38_info(&params, false));
                     fe = FrontEnd::T38(Box::new(T38FrontEnd::new(params.clone())));
                     info.transport = Some(Transport::T38);
                     session = make_session(t38_session_config(&cfg, &params, true));

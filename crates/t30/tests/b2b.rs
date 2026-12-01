@@ -1010,29 +1010,46 @@ fn notifications_order() {
     let kinds: Vec<&str> = sim.nodes[0]
         .notes
         .iter()
-        .map(|n| match n {
-            Notification::RemoteId(_) => "id",
-            Notification::Negotiated(_) => "neg",
-            Notification::PageStarted { .. } => "start",
-            Notification::PageDone { .. } => "done",
-            Notification::PageReceived { .. } => "recv",
-            Notification::Fallback { .. } => "fallback",
+        .filter_map(|n| match n {
+            Notification::RemoteId(_) => Some("id"),
+            Notification::Negotiated(_) => Some("neg"),
+            Notification::PageStarted { .. } => Some("start"),
+            Notification::PageDone { .. } => Some("done"),
+            Notification::PageReceived { .. } => Some("recv"),
+            Notification::Fallback { .. } => Some("fallback"),
+            Notification::RemoteDis(_) | Notification::Log { .. } => None,
         })
         .collect();
     assert_eq!(kinds, vec!["id", "neg", "start", "done", "start", "done"]);
     let kinds: Vec<&str> = sim.nodes[1]
         .notes
         .iter()
-        .map(|n| match n {
-            Notification::RemoteId(_) => "id",
-            Notification::Negotiated(_) => "neg",
-            Notification::PageStarted { .. } => "start",
-            Notification::PageDone { .. } => "done",
-            Notification::PageReceived { .. } => "recv",
-            Notification::Fallback { .. } => "fallback",
+        .filter_map(|n| match n {
+            Notification::RemoteId(_) => Some("id"),
+            Notification::Negotiated(_) => Some("neg"),
+            Notification::PageStarted { .. } => Some("start"),
+            Notification::PageDone { .. } => Some("done"),
+            Notification::PageReceived { .. } => Some("recv"),
+            Notification::Fallback { .. } => Some("fallback"),
+            Notification::RemoteDis(_) | Notification::Log { .. } => None,
         })
         .collect();
     assert_eq!(kinds, vec!["id", "neg", "start", "recv", "done", "start", "recv", "done"]);
+
+    // The sender reports the receiver's DIS, and both sides record a protocol log.
+    assert!(sim.nodes[0].notes.iter().any(|n| matches!(n, Notification::RemoteDis(d) if d.ready_to_receive)));
+    for node in &sim.nodes {
+        let log: Vec<&str> = node
+            .notes
+            .iter()
+            .filter_map(|n| match n {
+                Notification::Log { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(log.iter().any(|l| l.starts_with("negotiated ")), "{log:?}");
+        assert!(log.iter().all(|l| !l.starts_with("t30[")), "log lines carry no session tag: {log:?}");
+    }
 }
 
 #[test]

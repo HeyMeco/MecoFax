@@ -241,6 +241,28 @@ fn sim_info(pages_res: Option<&Bitmap>, t38: bool) -> SessionInfo {
         compression: Some("MMR".into()),
         resolution: pages_res.map(|p| crate::render::resolution_name(p.resolution).to_string()),
         transport: Some(if t38 { Transport::T38 } else { Transport::G711 }),
+        modulation: Some("V.17 14400".into()),
+        codec: Some("PCMA".into()),
+        t38: t38.then(|| mecofax_engine::T38Info {
+            version: 0,
+            max_bit_rate: 14400,
+            rate_management: "transferredTCF".into(),
+            error_correction: "redundancy".into(),
+            remote_initiated: true,
+        }),
+        v34: Some(if t38 { mecofax_engine::V34Status::T38Version } else { mecofax_engine::V34Status::AnswerToneOff }),
+        log: [
+            (0, "call is on G.711 PCMA"),
+            (2000, ">> CSI \"+49 30 9876543\""),
+            (2100, ">> DIS"),
+            (3400, "<< DCS V.17 14400 Fine MMR A4 ECM scan=0ms"),
+            (5200, "negotiated V.17 14400 Fine MMR A4 ECM scan=0ms"),
+            (5200, ">> CFR"),
+        ]
+        .into_iter()
+        .map(|(t_ms, text)| mecofax_engine::LogLine { t_ms, warn: false, text: text.into() })
+        .collect(),
+        ..Default::default()
     }
 }
 

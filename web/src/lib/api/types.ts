@@ -274,6 +274,64 @@ export interface TransmissionInfo {
   compression?: string | null;
   resolution?: string | null;
   transport?: 'g711' | 't38' | null;
+  /** Negotiated modulation, e.g. "V.17 14400", "V.34 33600". */
+  modulation?: string | null;
+  /** G.711 codec: "PCMA" | "PCMU". */
+  codec?: string | null;
+  t38?: T38Info | null;
+  /** Sending: the receiver's capabilities (DIS). */
+  remote_caps?: RemoteCaps | null;
+  /** Super G3 (V.34): used, or the first reason it was not. */
+  v34?: V34Status | null;
+  /** Slower modulations used after failed training, in order. */
+  fallbacks?: string[];
+  /** Receiving: per-page details. Only in `GET /faxes/{id}`. */
+  pages?: PageDetail[];
+  /** Protocol log. Only in `GET /faxes/{id}`. */
+  log?: ProtocolLine[];
+}
+
+export interface T38Info {
+  version: number;
+  max_bit_rate: number;
+  rate_management: string;
+  error_correction: string;
+  remote_initiated: boolean;
+}
+
+export interface RemoteCaps {
+  modulations: string[];
+  v8: boolean;
+  ecm: boolean;
+  compressions: string[];
+  resolutions: string[];
+  text: string;
+}
+
+export type V34Status =
+  | 'used'
+  | 'disabled'
+  | 'ecm_off'
+  | 't38_version'
+  | 'answer_tone_off'
+  | 'remote_no_v8'
+  | 'no_ansam'
+  | 'no_cm'
+  | 'remote_no_v34'
+  | 'v8_failed'
+  | 'training_failed';
+
+export interface PageDetail {
+  number: number;
+  width: number;
+  height: number;
+  bad_rows: number;
+}
+
+export interface ProtocolLine {
+  t_ms: number;
+  warn?: boolean;
+  text: string;
 }
 
 export interface Attempt {
