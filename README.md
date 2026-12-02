@@ -41,7 +41,11 @@ The [docker-compose.yml](docker-compose.yml) uses host networking, which is the 
 SIP and RTP on a LAN. Data lives in `./data`. Folder forwarding writes into `./faxes`, which is mounted at
 `/mnt/faxes`; you can mount other shares under `/mnt` too.
 
-To build a multi-arch image:
+Prebuilt multi-arch images are published to GitHub Container Registry: `ghcr.io/heymeco/mecofax:edge`
+tracks `main`, and release tags `vX.Y.Z` publish `:X.Y.Z` and `:latest`. To use one, set
+`image: ghcr.io/heymeco/mecofax:edge` in the compose file and remove the `build: .` line.
+
+To build a multi-arch image yourself:
 
 ```sh
 docker buildx build --platform linux/amd64,linux/arm64 -t mecofax:latest .
